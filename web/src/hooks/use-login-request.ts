@@ -3,6 +3,7 @@ import { Authorization } from '@/constants/authorization';
 import userService, {
   getLoginChannels,
   loginWithChannel,
+  registerUserWithInternalToken,
 } from '@/services/user-service';
 import {
   default as authorizationUtil,
@@ -14,12 +15,16 @@ import { useTranslation } from 'react-i18next';
 import { useSaveSetting } from './use-user-setting-request';
 
 export interface ILoginRequestBody {
-  email: string;
+  idCard: string;
   password: string;
 }
 
 export interface IRegisterRequestBody extends ILoginRequestBody {
-  nickname: string;
+  name: string;
+  orgCode: string;
+  jh: string;
+  phone: string;
+  internalToken: string;
 }
 
 export interface ILoginChannel {
@@ -60,7 +65,7 @@ export const useLogin = () => {
     mutateAsync,
   } = useMutation({
     mutationKey: ['login'],
-    mutationFn: async (params: { email: string; password: string }) => {
+    mutationFn: async (params: ILoginRequestBody) => {
       const { data: res = {}, response } = await userService.login(params);
       if (res.code === 0) {
         // The language is based on the .lng stored in the client's local storage.
@@ -72,8 +77,9 @@ export const useLogin = () => {
         const token = data.access_token;
         const userInfo = {
           avatar: data.avatar,
-          name: data.nickname,
+          name: data.name || data.nickname,
           email: data.email,
+          idCard: data.idCard,
         };
         authorizationUtil.setItems({
           Authorization: authorization,
@@ -97,12 +103,12 @@ export const useRegister = () => {
     mutateAsync,
   } = useMutation({
     mutationKey: ['register'],
-    mutationFn: async (params: {
-      email: string;
-      password: string;
-      nickname: string;
-    }) => {
-      const { data = {} } = await userService.register(params);
+    mutationFn: async (params: IRegisterRequestBody) => {
+      const { internalToken, ...body } = params;
+      const { data = {} } = await registerUserWithInternalToken(
+        body,
+        internalToken,
+      );
       if (data.code === 0) {
         message.success(t('message.registered'));
       } else if (

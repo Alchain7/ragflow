@@ -79,6 +79,14 @@ const methods = {
 const userService = registerServer<keyof typeof methods>(methods, request);
 
 export const getLoginChannels = () => request.get(api.loginChannels);
+export const registerUserWithInternalToken = (
+  params: Record<string, any>,
+  internalToken: string,
+) =>
+  request.post(register, {
+    data: params,
+    headers: { 'X-Internal-Token': internalToken },
+  });
 export const loginWithChannel = (channel: string) =>
   (window.location.href = api.loginChannel(channel));
 

@@ -32,6 +32,7 @@ from api.db.services.user_service import TenantService, UserService, UserTenantS
 from common.time_utils import current_timestamp, datetime_format, get_format_time
 from common.misc_utils import download_img, get_uuid
 from common.constants import RetCode
+from common.user_identity import build_internal_email, pick_user_identity
 from common.connection_utils import construct_response
 from api.utils.api_utils import (
     get_data_error_result,
@@ -58,6 +59,61 @@ from api.utils.web_utils import (
 from common import settings
 
 
+USER_PROVISIONING_TOKEN_HEADER = "X-Internal-Token"
+
+
+def _get_user_provisioning_token():
+    return os.environ.get("USER_PROVISIONING_TOKEN") or getattr(settings, "USER_PROVISIONING_TOKEN", "")
+
+
+def _validate_user_provisioning_token():
+    expected_token = _get_user_provisioning_token()
+    provided_token = request.headers.get(USER_PROVISIONING_TOKEN_HEADER, "")
+
+    if not expected_token:
+        return get_json_result(
+            data=False,
+            code=RetCode.AUTHENTICATION_ERROR,
+            message="User provisioning token is not configured!",
+        )
+    if not secrets.compare_digest(str(provided_token), str(expected_token)):
+        return get_json_result(
+            data=False,
+            code=RetCode.AUTHENTICATION_ERROR,
+            message="Invalid user provisioning token!",
+        )
+    return None
+
+
+def _validate_identity_payload(identity, password):
+    required_fields = {
+        "id_card": "idCard is required!",
+        "name": "name is required!",
+    }
+    for field, message in required_fields.items():
+        if not identity.get(field):
+            return get_json_result(data=False, code=RetCode.OPERATING_ERROR, message=message)
+
+    if not password:
+        return get_json_result(data=False, code=RetCode.OPERATING_ERROR, message="password is required!")
+
+    max_lengths = {
+        "id_card": 64,
+        "name": 100,
+        "org_code": 64,
+        "jh": 64,
+        "phone": 32,
+    }
+    for field, max_length in max_lengths.items():
+        if len(identity.get(field, "")) > max_length:
+            return get_json_result(
+                data=False,
+                code=RetCode.OPERATING_ERROR,
+                message=f"{field} length must be <= {max_length}!",
+            )
+    return None
+
+
 @manager.route("/auth/login", methods=["POST"])  # noqa: F821
 async def login():
     """
@@ -73,9 +129,9 @@ async def login():
         schema:
           type: object
           properties:
-            email:
+            idCard:
               type: string
-              description: User email.
+              description: User identity card number.
             password:
               type: string
               description: User password.
@@ -94,15 +150,21 @@ async def login():
         logging.warning("Login failed: invalid or empty JSON body")
         return get_json_result(data=False, code=RetCode.AUTHENTICATION_ERROR, message="Unauthorized!")
 
-    email = json_body.get("email", "")
+    identity = pick_user_identity(json_body)
+    id_card = identity["id_card"]
+    email = str(json_body.get("email", "") or "").strip()
 
-    users = UserService.query(email=email)
+    if not id_card and not email:
+        return get_json_result(data=False, code=RetCode.AUTHENTICATION_ERROR, message="idCard is required!")
+
+    users = UserService.query_user_by_id_card(id_card) if id_card else UserService.query(email=email)
     if not users:
-        logging.warning("Login failed: email not registered")
+        logging.warning("Login failed: user identity not registered")
+        identity_label = f"idCard: {id_card}" if id_card else f"Email: {email}"
         return get_json_result(
             data=False,
             code=RetCode.AUTHENTICATION_ERROR,
-            message=f"Email: {email} is not registered!",
+            message=f"{identity_label} is not registered!",
         )
 
     password = json_body.get("password")
@@ -112,7 +174,7 @@ async def login():
         logging.warning("Login failed: password decryption error")
         return get_json_result(data=False, code=RetCode.SERVER_ERROR, message="Fail to crypt password")
 
-    user = UserService.query_user(email, password)
+    user = UserService.query_user_with_id_card(id_card, password) if id_card else UserService.query_user(email, password)
 
     if user and hasattr(user, 'is_active') and user.is_active == "0":
         logging.warning("Login failed: disabled account for user_id=%s", user.id)
@@ -137,7 +199,7 @@ async def login():
         return get_json_result(
             data=False,
             code=RetCode.AUTHENTICATION_ERROR,
-            message="Email and password do not match!",
+            message="idCard and password do not match!" if id_card else "Email and password do not match!",
         )
 
 
@@ -461,10 +523,9 @@ def user_register(user_id, user):
 
 
 @manager.route("/users", methods=["POST"])  # noqa: F821
-@validate_request("nickname", "email", "password")
 async def user_add():
     """
-    Register a new user.
+    Provision a new password user.
     ---
     tags:
       - User
@@ -476,12 +537,21 @@ async def user_add():
         schema:
           type: object
           properties:
-            nickname:
+            idCard:
               type: string
-              description: User nickname.
-            email:
+              description: User identity card number.
+            name:
               type: string
-              description: User email.
+              description: User real name.
+            orgCode:
+              type: string
+              description: Organization code.
+            jh:
+              type: string
+              description: Police number.
+            phone:
+              type: string
+              description: Phone number.
             password:
               type: string
               description: User password.
@@ -491,26 +561,34 @@ async def user_add():
         schema:
           type: object
     """
+    token_error = _validate_user_provisioning_token()
+    if token_error:
+        return token_error
 
-    if not settings.REGISTER_ENABLED:
+    req = await get_request_json()
+    if not req:
+        return get_json_result(data=False, code=RetCode.OPERATING_ERROR, message="Request body is required!")
+
+    identity = pick_user_identity(req)
+    password = req.get("password")
+    validation_error = _validate_identity_payload(identity, password)
+    if validation_error:
+        return validation_error
+
+    if UserService.query_user_by_id_card(identity["id_card"]):
         return get_json_result(
             data=False,
-            message="User registration is disabled!",
+            message=f"idCard: {identity['id_card']} has already registered!",
             code=RetCode.OPERATING_ERROR,
         )
 
-    req = await get_request_json()
-    email_address = req["email"]
-
-    # Validate the email address
+    email_address = str(req.get("email", "") or "").strip() or build_internal_email(identity["id_card"])
     if not re.match(r"^[\w\._-]+@([\w_-]+\.)+[\w-]{2,}$", email_address):
         return get_json_result(
             data=False,
             message=f"Invalid email address: {email_address}!",
             code=RetCode.OPERATING_ERROR,
         )
-
-    # Check if the email address is already used
     if UserService.query(email=email_address):
         return get_json_result(
             data=False,
@@ -518,18 +596,22 @@ async def user_add():
             code=RetCode.OPERATING_ERROR,
         )
 
-    # Construct user info data
-    nickname = req["nickname"]
-    error_message, error_code = validate_nickname(nickname)
-    if error_message:
-        return get_json_result(data=False, message=error_message, code=error_code)
-    nickname = nickname.strip()
+    try:
+        password = decrypt(password)
+    except BaseException:
+        logging.warning("User provisioning failed: password decryption error")
+        return get_json_result(data=False, code=RetCode.SERVER_ERROR, message="Fail to crypt password")
 
     user_dict = {
         "access_token": get_uuid(),
         "email": email_address,
-        "nickname": nickname,
-        "password": decrypt(req["password"]),
+        "nickname": identity["name"],
+        "name": identity["name"],
+        "id_card": identity["id_card"],
+        "org_code": identity["org_code"],
+        "jh": identity["jh"],
+        "phone": identity["phone"],
+        "password": password,
         "login_channel": "password",
         "last_login_time": get_format_time(),
         "is_superuser": False,
@@ -539,16 +621,11 @@ async def user_add():
     try:
         users = user_register(user_id, user_dict)
         if not users:
-            raise Exception(f"Fail to register {email_address}.")
+            raise Exception(f"Fail to provision idCard: {identity['id_card']}.")
         if len(users) > 1:
             raise Exception(f"Same email: {email_address} exists!")
         user = users[0]
-        login_user(user)
-        return await construct_response(
-            data=user.to_safe_dict(for_self=True),
-            auth=user.get_id(),
-            message=f"{nickname}, welcome aboard!",
-        )
+        return get_json_result(data=user.to_safe_dict(for_self=True), message=f"{identity['name']}, user created!")
     except Exception as e:
         rollback_user_registration(user_id)
         logging.exception(e)

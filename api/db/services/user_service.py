@@ -103,6 +103,22 @@ class UserService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def query_user_by_id_card(cls, id_card):
+        users = cls.model.select().where((cls.model.id_card == id_card))
+        return list(users)
+
+    @classmethod
+    @DB.connection_context()
+    def query_user_with_id_card(cls, id_card, password):
+        user = cls.model.select().where((cls.model.id_card == id_card),
+                                        (cls.model.status == StatusEnum.VALID.value)).first()
+        if user and check_password_hash(str(user.password), password):
+            return user
+        else:
+            return None
+
+    @classmethod
+    @DB.connection_context()
     def query_user_by_email(cls, email):
         users = cls.model.select().where((cls.model.email == email))
         return list(users)

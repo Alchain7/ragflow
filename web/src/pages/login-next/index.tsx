@@ -69,26 +69,34 @@ function LoginFormContent({
           {title === 'login' ? t('loginTitle') : t('signUpTitle')}
         </h2>
       </div>
-      <div className=" w-full max-w-[540px] bg-bg-component backdrop-blur-sm rounded-2xl shadow-xl pt-14 pl-10 pr-10 pb-2 border border-border-button ">
+      <div
+        className={cn(
+          'w-full max-w-[540px] bg-bg-component backdrop-blur-sm rounded-2xl shadow-xl pl-10 pr-10 border border-border-button',
+          title === 'register' ? 'pt-8 pb-8' : 'pt-14 pb-2',
+        )}
+      >
         {!disablePasswordLogin && (
           <Form {...form}>
             <form
-              className="flex flex-col gap-8 text-text-primary "
+              className={cn(
+                'flex flex-col text-text-primary',
+                title === 'register' ? 'gap-5' : 'gap-8',
+              )}
               data-testid="auth-form"
               data-active={isActiveFace ? 'true' : undefined}
               onSubmit={form.handleSubmit(onCheck)}
             >
               <FormField
                 control={form.control}
-                name="email"
+                name="idCard"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel required>{t('emailLabel')}</FormLabel>
+                    <FormLabel required>{t('idCardLabel')}</FormLabel>
                     <FormControl>
                       <Input
-                        data-testid="auth-email"
-                        placeholder={t('emailPlaceholder')}
-                        autoComplete="email"
+                        data-testid="auth-id-card"
+                        placeholder={t('idCardPlaceholder')}
+                        autoComplete="username"
                         {...field}
                       />
                     </FormControl>
@@ -97,24 +105,78 @@ function LoginFormContent({
                 )}
               />
               {title === 'register' && (
-                <FormField
-                  control={form.control}
-                  name="nickname"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel required>{t('nicknameLabel')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          data-testid="auth-nickname"
-                          placeholder={t('nicknamePlaceholder')}
-                          autoComplete="username"
-                          {...field}
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
+                <>
+                  <FormField
+                    control={form.control}
+                    name="name"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel required>{t('nameLabel')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            data-testid="auth-name"
+                            placeholder={t('namePlaceholder')}
+                            autoComplete="name"
+                            {...field}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="orgCode"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('orgCodeLabel')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            data-testid="auth-org-code"
+                            placeholder={t('orgCodePlaceholder')}
+                            {...field}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="jh"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('jhLabel')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            data-testid="auth-jh"
+                            placeholder={t('jhPlaceholder')}
+                            {...field}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="phone"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('phoneLabel')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            data-testid="auth-phone"
+                            placeholder={t('phonePlaceholder')}
+                            autoComplete="tel"
+                            {...field}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </>
               )}
 
               <FormField
@@ -142,6 +204,28 @@ function LoginFormContent({
                   </FormItem>
                 )}
               />
+
+              {title === 'register' && (
+                <FormField
+                  control={form.control}
+                  name="internalToken"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel required>{t('internalTokenLabel')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          data-testid="auth-internal-token"
+                          type="password"
+                          placeholder={t('internalTokenPlaceholder')}
+                          autoComplete="off"
+                          {...field}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              )}
 
               {title === 'login' && (
                 <FormField
@@ -176,7 +260,10 @@ function LoginFormContent({
                 data-testid="auth-submit"
                 type="submit"
                 loading={loading}
-                className="bg-metallic-gradient border-b-[#00BEB4] border-b-2 hover:bg-metallic-gradient hover:border-b-[#02bcdd] w-full my-8"
+                className={cn(
+                  'bg-metallic-gradient border-b-[#00BEB4] border-b-2 hover:bg-metallic-gradient hover:border-b-[#02bcdd] w-full',
+                  title === 'register' ? 'my-4' : 'my-8',
+                )}
               >
                 {title === 'login' ? t('login') : t('continue')}
               </ButtonLoading>
@@ -260,7 +347,8 @@ const Login = () => {
     channelsLoading ||
     loginWithChannelLoading;
   const { config } = useSystemConfig();
-  const registerEnabled = config?.registerEnabled !== 0;
+  const [provisionRegisterVisible, setProvisionRegisterVisible] =
+    useState(false);
 
   const { isLogin } = useAuth();
   useEffect(() => {
@@ -275,7 +363,7 @@ const Login = () => {
 
   const changeTitle = () => {
     setIsLoginPage(title !== 'login');
-    if (title === 'login' && !registerEnabled) {
+    if (title === 'login' && !provisionRegisterVisible) {
       return;
     }
 
@@ -284,21 +372,48 @@ const Login = () => {
     }, 200);
   };
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.key.toLowerCase() === 'i') {
+        event.preventDefault();
+        setProvisionRegisterVisible((visible) => {
+          const nextVisible = !visible;
+          if (!nextVisible && title === 'register') {
+            setIsLoginPage(true);
+            setTitle('login');
+          }
+          return nextVisible;
+        });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [title]);
+
   const FormSchema = z
     .object({
-      nickname: z.string(),
-      email: z
-        .string()
-        .email()
-        .min(1, { message: t('emailPlaceholder') }),
+      idCard: z.string().min(1, { message: t('idCardPlaceholder') }),
+      name: z.string().optional(),
+      orgCode: z.string().optional(),
+      jh: z.string().optional(),
+      phone: z.string().optional(),
+      internalToken: z.string().optional(),
       password: z.string().min(1, { message: t('passwordPlaceholder') }),
       remember: z.boolean().optional(),
     })
     .superRefine((data, ctx) => {
-      if (title === 'register' && !data.nickname) {
+      if (title === 'register' && !data.name?.trim()) {
         ctx.addIssue({
-          path: ['nickname'],
-          message: 'nicknamePlaceholder',
+          path: ['name'],
+          message: t('namePlaceholder'),
+          code: z.ZodIssueCode.custom,
+        });
+      }
+      if (title === 'register' && !data.internalToken?.trim()) {
+        ctx.addIssue({
+          path: ['internalToken'],
+          message: t('internalTokenPlaceholder'),
           code: z.ZodIssueCode.custom,
         });
       }
@@ -306,8 +421,12 @@ const Login = () => {
   type FormValues = z.infer<typeof FormSchema>;
   const form = useForm<FormValues>({
     defaultValues: {
-      nickname: '',
-      email: '',
+      idCard: '',
+      name: '',
+      orgCode: '',
+      jh: '',
+      phone: '',
+      internalToken: '',
       password: '',
       remember: false,
     },
@@ -320,7 +439,7 @@ const Login = () => {
 
       if (title === 'login') {
         const code = await login({
-          email: `${params.email}`.trim(),
+          idCard: `${params.idCard}`.trim(),
           password: rsaPassWord,
         });
         if (code === 0) {
@@ -328,16 +447,21 @@ const Login = () => {
         }
       } else {
         const code = await register({
-          nickname: params.nickname,
-          email: params.email,
+          idCard: `${params.idCard}`.trim(),
+          name: `${params.name}`.trim(),
+          orgCode: `${params.orgCode || ''}`.trim(),
+          jh: `${params.jh || ''}`.trim(),
+          phone: `${params.phone || ''}`.trim(),
+          internalToken: `${params.internalToken}`.trim(),
           password: rsaPassWord,
         });
         if (code === 0) {
           setTitle('login');
+          setIsLoginPage(true);
         }
       }
-    } catch (errorInfo) {
-      console.log('Failed:', errorInfo);
+    } catch {
+      // Form validation errors are already shown next to fields.
     }
   };
 
@@ -376,7 +500,14 @@ const Login = () => {
             {t('title')}
           </h1>
         </div>
-        <div className="relative z-10 flex flex-col items-center justify-center min-h-[1050px] px-4 sm:px-6 lg:px-8">
+        <div
+          className={cn(
+            'relative z-10 flex flex-col items-center min-h-[1050px] px-4 sm:px-6 lg:px-8',
+            title === 'register'
+              ? 'justify-start pt-40 pb-12'
+              : 'justify-center',
+          )}
+        >
           {/* Login Form */}
           <FlipCard3D isLoginPage={isLoginPage}>
             <LoginFormContent
@@ -386,7 +517,7 @@ const Login = () => {
               loading={loading}
               onCheck={onCheck}
               changeTitle={changeTitle}
-              registerEnabled={registerEnabled}
+              registerEnabled={provisionRegisterVisible}
               channels={channels || []}
               handleLoginWithChannel={handleLoginWithChannel}
               t={t}

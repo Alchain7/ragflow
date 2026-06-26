@@ -104,6 +104,12 @@ class _DummyUser:
     def to_dict(self):
         return {"id": self.id, "email": self.email}
 
+    def to_safe_dict(self, *, for_self: bool = False):
+        result = {"id": self.id, "nickname": self.nickname}
+        if for_self:
+            result["email"] = self.email
+        return result
+
 
 class _Field:
     def __init__(self, name):
@@ -143,7 +149,7 @@ def _load_user_app(monkeypatch):
 
     quart_mod = ModuleType("quart")
     quart_mod.session = {}
-    quart_mod.request = SimpleNamespace(args=_Args({}))
+    quart_mod.request = SimpleNamespace(args=_Args({}), headers={})
 
     async def _make_response(data):
         return _DummyResponse(data)
@@ -284,6 +290,14 @@ def _load_user_app(monkeypatch):
             return []
 
         @staticmethod
+        def query_user_by_id_card(_id_card):
+            return []
+
+        @staticmethod
+        def query_user_with_id_card(_id_card, _password):
+            return None
+
+        @staticmethod
         def save(**_kwargs):
             return True
 
@@ -389,6 +403,7 @@ def _load_user_app(monkeypatch):
     settings_mod.IMAGE2TEXT_MDL = "img-mdl"
     settings_mod.RERANK_MDL = "rerank-mdl"
     settings_mod.REGISTER_ENABLED = True
+    settings_mod.USER_PROVISIONING_TOKEN = "unit-token"
     monkeypatch.setitem(sys.modules, "common.settings", settings_mod)
     common_pkg.settings = settings_mod
 
@@ -809,29 +824,50 @@ def test_registration_helpers_and_register_route_matrix_unit(monkeypatch):
     )
     assert res is None
 
-    monkeypatch.setattr(module.settings, "REGISTER_ENABLED", False)
-    _set_request_json(monkeypatch, module, {"nickname": "neo", "email": "neo@example.com", "password": "enc"})
+    new_user_payload = {
+        "idCard": "11010119900307123X",
+        "name": "neo",
+        "orgCode": "org-1",
+        "jh": "000001",
+        "phone": "13800000000",
+        "password": "enc",
+    }
+
+    module.request.headers = {}
+    _set_request_json(monkeypatch, module, new_user_payload)
+    res = _run(module.user_add())
+    assert res["code"] == module.RetCode.AUTHENTICATION_ERROR, res
+    assert "token" in res["message"].lower(), res
+
+    module.request.headers = {module.USER_PROVISIONING_TOKEN_HEADER: "unit-token"}
+    monkeypatch.setattr(module.UserService, "query_user_by_id_card", lambda _id_card: [_DummyUser("exists", "exists@example.com")])
     res = _run(module.user_add())
     assert res["code"] == module.RetCode.OPERATING_ERROR, res
-    assert "disabled" in res["message"], res
+    assert "idCard" in res["message"], res
 
-    monkeypatch.setattr(module.settings, "REGISTER_ENABLED", True)
-    _set_request_json(monkeypatch, module, {"nickname": "neo", "email": "bad-email", "password": "enc"})
-    res = _run(module.user_add())
-    assert res["code"] == module.RetCode.OPERATING_ERROR, res
-    assert "Invalid email address" in res["message"], res
-
+    monkeypatch.setattr(module.UserService, "query_user_by_id_card", lambda _id_card: [])
     monkeypatch.setattr(module.UserService, "query", lambda **_kwargs: [])
     monkeypatch.setattr(module, "decrypt", lambda value: value)
     monkeypatch.setattr(module, "get_uuid", lambda: "new-user-id")
     rollback_calls = []
     monkeypatch.setattr(module, "rollback_user_registration", lambda user_id: rollback_calls.append(user_id))
 
-    _set_request_json(monkeypatch, module, {"nickname": "neo", "email": "neo@example.com", "password": "enc"})
+    captured = {}
+    monkeypatch.setattr(
+        module,
+        "user_register",
+        lambda _user_id, payload: captured.update(payload) or [_DummyUser("new-user-id", payload["email"], nickname=payload["nickname"])],
+    )
+    res = _run(module.user_add())
+    assert res["code"] == 0, res
+    assert captured["id_card"] == "11010119900307123X", captured
+    assert captured["name"] == "neo", captured
+    assert captured["email"] == "11010119900307123x@idcard.local", captured
+
     monkeypatch.setattr(module, "user_register", lambda _user_id, _payload: None)
     res = _run(module.user_add())
     assert res["code"] == module.RetCode.EXCEPTION_ERROR, res
-    assert "Fail to register neo@example.com." in res["message"], res
+    assert "Fail to provision idCard" in res["message"], res
     assert rollback_calls == ["new-user-id"], rollback_calls
 
     rollback_calls.clear()
@@ -840,10 +876,9 @@ def test_registration_helpers_and_register_route_matrix_unit(monkeypatch):
         "user_register",
         lambda _user_id, _payload: [_DummyUser("dup-1", "neo@example.com"), _DummyUser("dup-2", "neo@example.com")],
     )
-    _set_request_json(monkeypatch, module, {"nickname": "neo", "email": "neo@example.com", "password": "enc"})
     res = _run(module.user_add())
     assert res["code"] == module.RetCode.EXCEPTION_ERROR, res
-    assert "Same email: neo@example.com exists!" in res["message"], res
+    assert "Same email: 11010119900307123x@idcard.local exists!" in res["message"], res
     assert rollback_calls == ["new-user-id"], rollback_calls
 
 

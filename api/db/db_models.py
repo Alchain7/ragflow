@@ -705,11 +705,16 @@ def fill_db_model_object(model_object, human_model_dict):
 
 
 class User(DataBaseModel, AuthUser):
-    SENSITIVE_FIELDS = {"password", "access_token", "email"}
+    SENSITIVE_FIELDS = {"password", "access_token", "email", "id_card", "name", "org_code", "jh", "phone"}
 
     id = CharField(max_length=32, primary_key=True)
     access_token = CharField(max_length=255, null=True, index=True)
     nickname = CharField(max_length=100, null=False, help_text="nicky name", index=True)
+    name = CharField(max_length=100, null=True, help_text="real name", index=True)
+    id_card = CharField(max_length=64, null=True, help_text="identity card number", unique=True)
+    org_code = CharField(max_length=64, null=True, help_text="organization code", index=True)
+    jh = CharField(max_length=64, null=True, help_text="police number", index=True)
+    phone = CharField(max_length=32, null=True, help_text="phone number", index=True)
     password = CharField(max_length=255, null=True, help_text="password", index=True)
     email = CharField(max_length=255, null=False, help_text="email", unique=True)
     avatar = TextField(null=True, help_text="avatar base64 string")
@@ -740,6 +745,11 @@ class User(DataBaseModel, AuthUser):
         result = {k: v for k, v in self.to_dict().items() if k not in self.SENSITIVE_FIELDS}
         if for_self:
             result["email"] = self.email
+            result["idCard"] = self.id_card
+            result["name"] = self.name or self.nickname
+            result["orgCode"] = self.org_code
+            result["jh"] = self.jh
+            result["phone"] = self.phone
         logging.debug("User %s serialized safely, filtered fields: %s", self.id, self.SENSITIVE_FIELDS)
         return result
 
@@ -1564,6 +1574,52 @@ def migrate_add_unique_email(migrator):
         logging.critical("Failed to add UNIQUE constraint on user.email: %s", ex)
 
 
+def migrate_add_unique_id_card(migrator):
+    """Add UNIQUE constraint to user.id_card (idempotent)."""
+    try:
+        if settings.DATABASE_TYPE.upper() == "POSTGRES":
+            cursor = DB.execute_sql("""
+                SELECT COUNT(*)
+                FROM pg_indexes
+                WHERE tablename = 'user'
+                  AND indexname = 'user_id_card'
+            """)
+            result = cursor.fetchone()
+            if result and result[0] > 0:
+                logging.info("UNIQUE index on user.id_card already exists, skipping migration")
+                return
+        else:
+            cursor = DB.execute_sql("""
+                SELECT index_name, non_unique
+                FROM information_schema.statistics
+                WHERE table_schema = DATABASE()
+                  AND table_name = 'user'
+                  AND column_name = 'id_card'
+                LIMIT 1
+            """)
+            row = cursor.fetchone()
+            if row:
+                index_name, non_unique = row
+                if non_unique == 0:
+                    logging.info("UNIQUE index on user.id_card already exists, skipping migration")
+                    return
+                DB.execute_sql(f"ALTER TABLE `user` DROP INDEX `{index_name}`")
+                logging.info(f"Dropped non-unique index '{index_name}' on user.id_card before adding unique index")
+    except Exception as ex:
+        logging.warning(f"Failed to check/prepare id_card index on user table: {ex}, continuing with migration")
+
+    try:
+        migrate(migrator.add_index("user", ("id_card",), unique=True))
+    except (OperationalError, ProgrammingError) as ex:
+        msg = str(ex)
+        if "1061" in msg or "Duplicate key name" in msg or "already exists" in msg.lower():
+            pass
+        else:
+            logging.critical("Failed to add UNIQUE constraint on user.id_card: %s", ex)
+    except Exception as ex:
+        logging.critical("Failed to add UNIQUE constraint on user.id_card: %s", ex)
+
+
 
 def update_tenant_llm_to_id_primary_key():
     """Add ID and set to primary key step by step."""
@@ -1707,6 +1763,11 @@ def _update_tenant_llm_to_id_primary_key_postgres():
 def migrate_db():
     logging.disable(logging.ERROR)
     migrator = DatabaseMigrator[settings.DATABASE_TYPE.upper()].value(DB)
+    alter_db_add_column(migrator, "user", "name", CharField(max_length=100, null=True, help_text="real name", index=True))
+    alter_db_add_column(migrator, "user", "id_card", CharField(max_length=64, null=True, help_text="identity card number", index=True))
+    alter_db_add_column(migrator, "user", "org_code", CharField(max_length=64, null=True, help_text="organization code", index=True))
+    alter_db_add_column(migrator, "user", "jh", CharField(max_length=64, null=True, help_text="police number", index=True))
+    alter_db_add_column(migrator, "user", "phone", CharField(max_length=32, null=True, help_text="phone number", index=True))
     alter_db_add_column(migrator, "file", "source_type", CharField(max_length=128, null=False, default="", help_text="where dose this document come from", index=True))
     alter_db_add_column(migrator, "tenant", "rerank_id", CharField(max_length=128, null=False, default="BAAI/bge-reranker-v2-m3", help_text="default rerank model ID"))
     alter_db_add_column(migrator, "dialog", "rerank_id", CharField(max_length=128, null=False, default="", help_text="default rerank model ID"))
@@ -1804,3 +1865,4 @@ def migrate_db():
     logging.disable(logging.NOTSET)
     # this is after re-enabling logging to allow logging changed user emails
     migrate_add_unique_email(migrator)
+    migrate_add_unique_id_card(migrator)

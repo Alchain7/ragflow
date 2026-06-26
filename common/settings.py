@@ -95,6 +95,7 @@ kg_retriever = None
 
 # user registration switch
 REGISTER_ENABLED = 1
+USER_PROVISIONING_TOKEN = os.getenv("USER_PROVISIONING_TOKEN", "")
 
 # SSO-only mode: hide password login form
 DISABLE_PASSWORD_LOGIN = False
@@ -228,6 +229,9 @@ def init_settings():
         REGISTER_ENABLED = int(os.environ.get("REGISTER_ENABLED", "1"))
     except Exception:
         pass
+
+    global USER_PROVISIONING_TOKEN
+    USER_PROVISIONING_TOKEN = os.environ.get("USER_PROVISIONING_TOKEN", USER_PROVISIONING_TOKEN)
 
     global DISABLE_PASSWORD_LOGIN
     try:
@@ -450,4 +454,3 @@ def _resolve_per_model_config(entry_dict, backup_factory, backup_api_key, backup
 def print_rag_settings():
     logging.info(f"MAX_CONTENT_LENGTH: {DOC_MAXIMUM_SIZE}")
     logging.info(f"MAX_FILE_COUNT_PER_USER: {int(os.environ.get('MAX_FILE_NUM_PER_USER', 0))}")
-

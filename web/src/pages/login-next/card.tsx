@@ -11,7 +11,6 @@ const FlipCard3D = (props: IProps) => {
   const { children, isLoginPage } = props;
   const [isFlipped, setIsFlipped] = useState(false);
   useEffect(() => {
-    console.log('title', isLoginPage);
     if (isLoginPage) {
       setIsFlipped(false);
     } else {
@@ -29,7 +28,9 @@ const FlipCard3D = (props: IProps) => {
   return (
     <>
       {isBackfaceVisibilitySupported() && (
-        <div className="relative w-full h-full perspective-1000">
+        <div
+          className={`relative w-full perspective-1000 ${isLoginPage ? 'auth-card-login' : 'auth-card-register'}`}
+        >
           <div
             className={`relative w-full h-full transition-transform transform-style-3d ${isFlipped ? 'rotate-y-180' : ''}`}
           >
