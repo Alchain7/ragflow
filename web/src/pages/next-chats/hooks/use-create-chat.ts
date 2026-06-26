@@ -1,6 +1,7 @@
 import { useSetModalState } from '@/hooks/common-hooks';
 import { useCreateChat } from '@/hooks/use-chat-request';
 import { useFetchDefaultModelDictionary } from '@/hooks/use-llm-request';
+import { buildPromptConfigForDatasetIds } from '@/utils/chat-prompt-mode';
 import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -22,19 +23,11 @@ export const useCreateChatDialog = () => {
       language: 'English',
       description: '',
       dataset_ids: [],
-      prompt_config: {
-        empty_response: '',
-        prologue: t('chat.setAnOpenerInitial'),
-        quote: true,
-        keyword: false,
-        tts: false,
-        system: t('chat.systemInitialValue'),
-        refine_multiturn: false,
-        use_kg: false,
-        reasoning: false,
-        parameters: [{ key: 'knowledge', optional: false }],
-        toc_enhance: false,
-      },
+      prompt_config: buildPromptConfigForDatasetIds(
+        [],
+        t('chat.systemInitialValue'),
+        t('chat.setAnOpenerInitial'),
+      ),
       llm_id: defaultModelDictionary?.llm_id,
       llm_setting: {},
       similarity_threshold: 0.2,

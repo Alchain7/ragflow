@@ -7,15 +7,16 @@ import { useSetModalState } from '@/hooks/common-hooks';
 import { useFetchChat, useUpdateChat } from '@/hooks/use-chat-request';
 import { useFindLlmByUuid } from '@/hooks/use-llm-request';
 import { cn } from '@/lib/utils';
+import { normalizePromptConfigForDatasetIds } from '@/utils/chat-prompt-mode';
 import {
   removeUselessFieldsFromValues,
   setLLMSettingEnabledValues,
 } from '@/utils/form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { isEmpty, omit } from 'lodash';
+import { isEmpty, isEqual, omit } from 'lodash';
 import { LucidePanelRightClose, LucideSettings } from 'lucide-react';
 import { useEffect } from 'react';
-import { useForm } from 'react-hook-form';
+import { useForm, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router';
 import { z } from 'zod';
@@ -74,6 +75,10 @@ export function ChatSettings({ hasSingleChatBox }: ChatSettingsProps) {
       },
     },
   });
+  const watchedDatasetIds = useWatch({
+    control: form.control,
+    name: 'dataset_ids',
+  });
 
   async function onSubmit(values: FormSchemaType) {
     const nextValues: Record<string, any> = removeUselessFieldsFromValues(
@@ -96,6 +101,11 @@ export function ChatSettings({ hasSingleChatBox }: ChatSettingsProps) {
         model_type: findLlmByUuid(nextValues.llm_id)?.model_type || 'chat',
       };
     }
+    nextValues.prompt_config = normalizePromptConfigForDatasetIds(
+      nextValues.prompt_config,
+      nextValues.dataset_ids ?? [],
+      t('chat.systemInitialValue'),
+    );
 
     updateChat({
       chatId: id!,
@@ -144,6 +154,26 @@ export function ChatSettings({ hasSingleChatBox }: ChatSettingsProps) {
       form.reset(nextData as FormSchemaType);
     }
   }, [data, form]);
+
+  useEffect(() => {
+    if (!settingVisible || isEmpty(data)) {
+      return;
+    }
+
+    const currentPromptConfig = form.getValues('prompt_config');
+    const nextPromptConfig = normalizePromptConfigForDatasetIds(
+      currentPromptConfig,
+      watchedDatasetIds ?? [],
+      t('chat.systemInitialValue'),
+    );
+
+    if (!isEqual(currentPromptConfig, nextPromptConfig)) {
+      form.setValue('prompt_config', nextPromptConfig, {
+        shouldDirty: true,
+        shouldValidate: true,
+      });
+    }
+  }, [data, form, settingVisible, t, watchedDatasetIds]);
 
   return (
     <>

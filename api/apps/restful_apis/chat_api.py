@@ -47,6 +47,7 @@ from api.utils.api_utils import (
 )
 from api.utils.pagination_utils import validate_rest_api_page_size
 from common.constants import LLMType, RetCode, StatusEnum
+from common.chat_prompt_config import normalize_prompt_config_for_kb_mode
 from common import settings
 from common.misc_utils import get_uuid, thread_pool_exec
 from rag.prompts.generator import chunks_format
@@ -414,6 +415,11 @@ async def create():
         req.setdefault("vector_similarity_weight", 0.3)
         req.setdefault("icon", "")
         _apply_prompt_defaults(req)
+        req["prompt_config"] = normalize_prompt_config_for_kb_mode(
+            req.get("prompt_config"),
+            bool(req.get("kb_ids")),
+            rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
+        )
         # err = _validate_prompt_config(req["prompt_config"])
         # if err:
         #     return get_data_error_result(message=err)
@@ -560,12 +566,14 @@ async def update_chat(chat_id):
             # if err:
             #     return get_data_error_result(message=err)
 
-        # prompt_config = req.get("prompt_config", {})
-        # if not prompt_config:
-        #     prompt_config = current_chat.get("prompt_config", {})
-        # kb_ids = req.get("kb_ids", current_chat.get("kb_ids", []))
-        # if not kb_ids and not prompt_config.get("tavily_api_key") and _has_knowledge_placeholder(prompt_config):
-        #     return get_data_error_result(message="Please remove `{knowledge}` in system prompt since no dataset / Tavily used here.")
+        if "prompt_config" in req or "kb_ids" in req:
+            prompt_config = req.get("prompt_config", current_chat.get("prompt_config", {}))
+            kb_ids = req.get("kb_ids", current_chat.get("kb_ids", []))
+            req["prompt_config"] = normalize_prompt_config_for_kb_mode(
+                prompt_config,
+                bool(kb_ids),
+                rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
+            )
         req = {field: value for field, value in req.items() if field in _PERSISTED_FIELDS}
         for field in _READONLY_FIELDS:
             req.pop(field, None)
@@ -650,11 +658,14 @@ async def patch_chat(chat_id):
             llm_setting.update(req["llm_setting"])
             req["llm_setting"] = llm_setting
 
-        # if "prompt_config" in req or "kb_ids" in req:
-        #     prompt_config = req.get("prompt_config", current_chat.get("prompt_config", {}))
-        #     kb_ids = req.get("kb_ids", current_chat.get("kb_ids", []))
-        #     if not kb_ids and not prompt_config.get("tavily_api_key") and _has_knowledge_placeholder(prompt_config):
-        #         return get_data_error_result(message="Please remove `{knowledge}` in system prompt since no dataset / Tavily used here.")
+        if "prompt_config" in req or "kb_ids" in req:
+            prompt_config = req.get("prompt_config", current_chat.get("prompt_config", {}))
+            kb_ids = req.get("kb_ids", current_chat.get("kb_ids", []))
+            req["prompt_config"] = normalize_prompt_config_for_kb_mode(
+                prompt_config,
+                bool(kb_ids),
+                rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
+            )
 
         req = {field: value for field, value in req.items() if field in _PERSISTED_FIELDS}
         for field in _READONLY_FIELDS:

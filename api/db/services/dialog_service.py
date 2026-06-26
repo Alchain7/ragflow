@@ -34,6 +34,7 @@ from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.langfuse_service import TenantLangfuseService
 from api.db.services.llm_service import LLMBundle
+from common.chat_prompt_config import normalize_prompt_config_for_kb_mode, sanitize_general_chat_history
 from common.metadata_utils import apply_meta_data_filter
 from api.utils.reference_metadata_utils import (
     enrich_chunks_with_document_metadata,
@@ -306,12 +307,17 @@ async def async_chat_solo(dialog, messages, stream=True, session_id=None):
     chat_mdl = LLMBundle(dialog.tenant_id, model_config, langfuse_session_id=session_id)
     factory = model_config.get("llm_factory", "") if model_config else ""
 
-    prompt_config = dialog.prompt_config
+    prompt_config = normalize_prompt_config_for_kb_mode(
+        dialog.prompt_config,
+        has_knowledge=bool(dialog.kb_ids),
+    )
     tts_mdl = None
     if prompt_config.get("tts"):
         default_tts_model = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.TTS)
         tts_mdl = LLMBundle(dialog.tenant_id, default_tts_model, trace_context=chat_mdl.trace_context, langfuse_session_id=session_id)
     msg = [{"role": m["role"], "content": re.sub(r"##\d+\$\$", "", m["content"])} for m in messages if m["role"] != "system"]
+    if not dialog.kb_ids:
+        msg = sanitize_general_chat_history(msg)
     if attachments and msg:
         msg[-1]["content"] += attachments
     if "chat" in llm_types and image_attachments:
