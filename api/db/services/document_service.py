@@ -26,6 +26,7 @@ from api.db.db_models import DB, Document, Knowledgebase, Task, Tenant, UserTena
 from api.db.db_utils import bulk_insert_into_db
 from api.db.services.common_service import CommonService, retry_deadlock_operation
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.doc_metadata_service import DocMetadataService
 
 from common import settings
@@ -53,6 +54,8 @@ class DocumentService(CommonService):
             cls.model.source_type,
             cls.model.type,
             cls.model.created_by,
+            cls.model.department_id,
+            cls.model.department_name,
             cls.model.name,
             cls.model.location,
             cls.model.size,
@@ -767,7 +770,10 @@ class DocumentService(CommonService):
         e, doc = cls.get_by_id(doc_id)
         if not e:
             return False
-        return KnowledgebaseService.accessible(doc.kb_id, user_id)
+        if not KnowledgebaseService.accessible(doc.kb_id, user_id):
+            return False
+        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(doc.kb_id, user_id)
+        return allowed_doc_ids is None or doc_id in allowed_doc_ids
 
     @classmethod
     @DB.connection_context()

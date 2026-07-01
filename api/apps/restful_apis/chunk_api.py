@@ -33,6 +33,7 @@ from api.db.db_models import Document, Task
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
+from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.task_service import TaskService, cancel_all_task_of, queue_tasks
@@ -317,6 +318,8 @@ async def retrieval_test(tenant_id):
                 doc_ids = ["-999"]
         else:
             doc_ids = None
+    allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(kb_ids, tenant_id)
+    doc_ids = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, doc_ids)
     similarity_threshold = float(req.get("similarity_threshold", 0.2))
     vector_similarity_weight = float(req.get("vector_similarity_weight", 0.3))
     top = int(req.get("top_k", 1024))
@@ -405,6 +408,8 @@ async def list_chunks(tenant_id, dataset_id, document_id):
     doc = DocumentService.query(id=document_id, kb_id=dataset_id)
     if not doc:
         return get_error_data_result(message=f"You don't own the document {document_id}.")
+    if not DocumentService.accessible(document_id, tenant_id):
+        return get_error_data_result(message=f"You don't own the document {document_id}.")
     doc = doc[0]
     req = request.args
     page = int(req.get("page", 1))
@@ -490,6 +495,8 @@ async def get_chunk(tenant_id, dataset_id, document_id, chunk_id):
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
     doc = DocumentService.query(id=document_id, kb_id=dataset_id)
     if not doc:
+        return get_error_data_result(message=f"You don't own the document {document_id}.")
+    if not DocumentService.accessible(document_id, tenant_id):
         return get_error_data_result(message=f"You don't own the document {document_id}.")
     try:
         chunk = settings.docStoreConn.get(chunk_id, search.index_name(dataset_tenant_id), [dataset_id])

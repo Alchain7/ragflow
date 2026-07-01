@@ -63,7 +63,129 @@ RAGFlow v0.26 版本代码管理需要维护 3 个分支：
 3. 将官方更新与定制开发内容合并到 `gitee_merged` 分支进行测试。
 4. 测试没有问题后，再决定是否将 `gitee_merged` 合回 `gitee_zq`，或直接用于部署。
 
+## RAGFlow 工程化改造：引入 RuoYi 基础能力
+
+RAGFlow 本身更偏向 AI、RAG、知识库、文档解析、检索和问答能力，但在企业内部落地时，还需要一套成熟的后台基础能力，例如统一登录、用户管理、部门组织、字典配置、权限控制等。
+
+因此，工程化改造的思路是：保留 RAGFlow 的 AI 和 RAG 核心能力，引入 RuoYi（若依）的企业后台基础能力，让 RAGFlow 更适合企业内部系统集成和长期维护。
+
+主要引入内容：
+
+| 能力 | 作用 |
+| --- | --- |
+| RuoYi 登录 | 统一登录入口，避免 RAGFlow 单独维护一套账号登录体系。 |
+| 用户管理 | 使用企业内部用户体系，方便人员新增、停用、信息同步和账号管理。 |
+| 部门管理 | 将用户和组织架构关联起来，为知识库、权限、数据范围控制提供基础。 |
+| 字典管理 | 将系统中的枚举、类型、状态等配置化，减少硬编码，方便后台维护。 |
+| 权限管理 | 按角色、菜单、接口、数据范围控制访问权限，满足企业内部安全要求。 |
+
+改造思路：
+
+1. 账号体系以 RuoYi 为主，RAGFlow 侧只保留与 AI、知识库、会话相关的用户映射关系。
+2. 登录认证优先复用 RuoYi 登录态或令牌，减少多套登录带来的使用和维护成本。
+3. 用户、部门、角色等基础数据由 RuoYi 统一管理，RAGFlow 根据业务需要同步或引用。
+4. RAGFlow 中的知识库、文件、聊天助手、模型配置等资源，逐步接入用户、部门、角色权限。
+5. 字典类配置优先放到 RuoYi 字典中维护，避免把业务状态写死在代码里。
+
+这样做的好处：
+
+- 统一账号入口，用户不需要在 RAGFlow 和企业系统之间重复登录。
+- 复用成熟的用户、部门、角色、权限能力，减少重复造后台管理功能。
+- 更容易接入企业已有组织架构和权限体系。
+- 为知识库共享、部门可见、角色授权、数据隔离等功能打基础。
+- 降低后续维护成本，业务配置可以通过后台维护，而不是频繁改代码。
+- 提高系统安全性和可控性，适合企业内部正式部署。
+
+一句话总结：RuoYi 负责企业后台基础能力，RAGFlow 负责 AI 知识库和 RAG 问答能力，两者结合后，系统更适合企业内部工程化落地。
+
+## 集成 RuoYi 登录接口后的 RAGFlow 登录逻辑
+
+集成 RuoYi 登录后，RAGFlow 的登录逻辑从“自己校验本地用户密码”改成了“把账号密码交给 RuoYi 校验，RAGFlow 只维护本地影子用户和业务数据”。
+
+新的登录链路：
+
+1. 前端调用 RAGFlow 登录接口。
+2. RAGFlow 后端解密前端传入的密码。
+3. RAGFlow 调用 RuoYi `/auth/login` 接口。
+4. RuoYi 校验账号密码并返回 `access_token`。
+5. RAGFlow 使用 RuoYi token 调用 `/system/user/getInfo` 获取当前用户信息。
+6. RAGFlow 将 RuoYi 用户同步成本地影子用户。
+7. 后续请求使用 `Authorization: Bearer <RuoYi access_token>` 访问 RAGFlow。
+
+核心思路：
+
+- RuoYi 负责身份认证，判断用户能不能登录。
+- RAGFlow 不再直接判断 RuoYi 用户密码是否正确。
+- RAGFlow 仍保留本地用户 ID，用来关联知识库、文件、会话、租户、模型配置等原有业务数据。
+- RuoYi 用户和 RAGFlow 本地用户之间通过 `ruoyi_user_id`、`id_card` 等字段建立映射。
+
+主要改动：
+
+| 改动点 | 说明 |
+| --- | --- |
+| 新增认证开关 | 通过 `AUTH_PROVIDER` 或 `authentication.provider` 控制认证模式。当值为 `ruoyi` 时启用 RuoYi 登录。 |
+| 改造登录接口 | `/api/v1/auth/login` 在 RuoYi 模式下不再走本地密码校验，而是调用 RuoYi 登录接口。 |
+| 改造 token 来源 | 登录成功后返回 RuoYi `access_token`，并放入响应头 `Authorization: Bearer <token>`。 |
+| 改造当前用户识别 | 后续请求通过 RuoYi token 调用 RuoYi 用户信息接口，再同步并解析成本地 `current_user`。 |
+| 关闭本地 session fallback | RuoYi 模式下不再允许没有 `Authorization` 请求头时回退到本地 session，避免绕过统一身份认证。 |
+| 新增用户同步逻辑 | RuoYi 用户登录后，同步或创建 RAGFlow 本地影子用户，保证知识库、文件等业务数据仍挂在本地用户 ID 下。 |
+| 改造登出接口 | `/api/v1/auth/logout` 在 RuoYi 模式下会调用 RuoYi 登出接口，再失效 RAGFlow 本地 `access_token`。 |
+
+用户同步规则：
+
+1. 先按 `ruoyi_user_id` 查找 RAGFlow 本地用户。
+2. 再按 `id_card` 查找旧的 RAGFlow 本地用户。
+3. 如果两个条件命中的是同一个用户，则更新该用户的 RuoYi 信息。
+4. 如果两个条件命中不同用户，则返回身份冲突错误。
+5. 如果没有命中任何用户，则创建 RAGFlow 影子用户、默认租户和根目录。
+
+这样设计的目的，是兼容原来已经通过 `idCard` 创建过的 RAGFlow 用户，避免接入 RuoYi 后重新创建用户，导致历史知识库、文件、API Token、聊天记录等数据断链。
+
+新增或复用的用户字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id_card` | 对应 RuoYi `sys_user.user_name`，作为登录唯一标识。 |
+| `ruoyi_user_id` | 对应 RuoYi `sys_user.user_id`，用于绑定 RuoYi 用户。 |
+| `ruoyi_roles` | RuoYi 角色 key 列表。 |
+| `ruoyi_permissions` | RuoYi 权限码列表，主要用于后续权限判断。 |
+| `ruoyi_dept_ancestors` | RuoYi 部门祖先 ID 列表，主要用于部门树和数据范围判断。 |
+| `org_code` | 当前部门 ID。 |
+| `jh` | 警号。 |
+| `phone` | 手机号。 |
+
+受影响接口：
+
+| 接口 | 影响 |
+| --- | --- |
+| `POST /api/v1/auth/login` | 直接受影响。RuoYi 模式下调用 RuoYi 登录，返回 RuoYi token。 |
+| `POST /api/v1/auth/logout` | 直接受影响。RuoYi 模式下调用 RuoYi 登出，再失效 RAGFlow 本地 token。 |
+| `GET /api/v1/users/me` | 当前用户来自 RuoYi token 解析后的本地影子用户，返回中包含 `ruoyiUserId`、`ruoyiRoles` 等信息。 |
+| `PATCH /api/v1/users/me` | 鉴权方式受影响，需要 RuoYi token；修改的仍是 RAGFlow 本地用户资料。RuoYi 模式下建议前端不要开放本地改密入口。 |
+| 所有 `@login_required` 接口 | 间接受影响。`current_user` 都由 RuoYi token 解析后映射得到，不再依赖本地 session cookie。 |
+| `GET /api/v1/datasets/categories` | 间接受影响。会读取当前 RuoYi token，用于查询 RuoYi 字典里的知识库分类。 |
+| `GET /api/v1/datasets/share/options` | 间接受影响。需要 RuoYi token 查询可共享的用户、角色、部门选项。 |
+
+主要涉及文件：
+
+- `api/apps/restful_apis/user_api.py`
+- `api/apps/services/ruoyi_auth_service.py`
+- `api/apps/services/ruoyi_user_sync_service.py`
+- `api/apps/__init__.py`
+- `api/db/db_models.py`
+- `common/settings.py`
+- `conf/service_conf.yaml`
+
+一句话总结：接入 RuoYi 后，RAGFlow 不再负责“判断这个人能不能登录”，而是让 RuoYi 负责身份认证；RAGFlow 负责把 RuoYi 用户映射成本地影子用户，并继续承载知识库、文件、会话、模型配置等 AI 业务数据。
+
 ## v0.26 本地后端调试启动方式
+
+当前开发环境采用这种方式：Docker 跑基础依赖，本地跑 RAGFlow 后端，并且 API Server 可以通过 VS Code Debug。
+
+- 基础依赖：`redis`、`es01`、`mysql`、`minio` 使用 Docker Compose 启动。
+- 启动命令：`docker compose -f docker/docker-compose-base.yml up -d mysql es01 redis minio`
+- 查看状态：`docker compose -f docker/docker-compose-base.yml ps`
+- 后端服务：API Server 和 Task Server 使用 VS Code 启动。
 
 目标：依赖服务继续使用 Docker 启动，RAGFlow 后端代码在本机 Python 环境中运行。这样修改后端代码后，不需要重新打镜像、删除容器、重建容器，可以直接重启本地进程或使用 VS Code 断点调试。
 
@@ -492,3 +614,507 @@ tenant_model_provider 表存在
 ```
 
 结论：`0.23.1` 的数据卷可以被本地 `0.26.0` 接管，并由新版本完成表结构和模型配置相关迁移。
+
+## 平台公共模型配置实现思路
+
+### 一、为什么要做平台公共配置
+
+RAGFlow 原有模型配置更偏向“每个用户或租户自己配置模型”。这种方式适合开放式 SaaS 场景，但不完全适合当前内部系统场景。
+
+当前目标是：普通用户登录后应该可以直接开始对话，不需要理解大模型厂商、API Key、Embedding 模型、Rerank 模型等配置项。模型供应商、默认聊天模型、默认向量模型、默认解析参数等公共能力，应该由管理员统一维护。
+
+因此需要把模型配置拆成“平台配置”和“个人配置”两层，再结合 RuoYi 角色做权限控制：
+
+- 平台模型配置：管理员统一维护，作为全系统默认配置。
+- 个人模型配置：`admin`、`editor` 等特殊角色可以维护自己的模型配置。
+- 普通用户配置：普通用户角色标识为 `common`，只能使用平台配置，不允许修改模型配置。
+
+配置生效优先级固定为：
+
+```text
+个人模型配置 > 平台模型配置
+```
+
+也就是说，用户有个人配置时优先用个人配置；用户没有个人配置，或者用户是 `common` 普通角色时，统一回退到平台配置。
+
+### 二、整体设计原则
+
+平台公共配置的核心不是新增一个孤立页面，而是要改变 RAGFlow 模型配置的生效逻辑。
+
+需要做到：
+
+1. 管理员可以在统一页面维护平台默认模型。
+2. 普通用户登录后无需配置模型即可聊天。
+3. `common` 用户不能看到或不能进入个人模型配置入口。
+4. `editor`、`admin` 可以配置个人模型，个人配置优先于平台配置。
+5. 聊天、知识库解析、向量化、重排等实际调用模型的地方，都应该读取“最终生效配置”，而不是只读取当前用户自己的 tenant 配置。
+6. 当平台配置缺失时，后端应该返回明确错误，提示管理员先配置平台默认模型，而不是让普通用户自己去配置。
+
+### 三、后端实现思路
+
+后端建议新增一套“平台配置 + 有效配置”的接口和服务层。
+
+平台配置可以存放在独立表，也可以复用系统配置表。为了后续扩展清晰，推荐使用独立配置结构，例如：
+
+```text
+platform_model_config
+```
+
+建议字段包括：
+
+| 字段 | 含义 |
+| --- | --- |
+| id | 主键 |
+| chat_model | 默认聊天模型，例如 qwen、deepseek、glm 等 |
+| chat_factory | 聊天模型所属供应商 |
+| embedding_model | 默认向量模型 |
+| embedding_factory | 向量模型所属供应商 |
+| rerank_model | 默认重排模型，可为空 |
+| rerank_factory | 重排模型所属供应商，可为空 |
+| asr_model | 语音识别模型，可为空 |
+| image2text_model | 图片理解模型，可为空 |
+| tts_model | 语音合成模型，可为空 |
+| model_params | 默认模型参数 JSON，例如 temperature、top_p、max_tokens |
+| enabled | 是否启用 |
+| created_by | 创建人 |
+| updated_by | 更新人 |
+| create_time | 创建时间 |
+| update_time | 更新时间 |
+
+后端服务层建议拆出两个概念：
+
+```text
+PlatformModelConfigService
+EffectiveModelConfigService
+```
+
+`PlatformModelConfigService` 负责平台配置的增删改查，只允许管理员写入。
+
+`EffectiveModelConfigService` 负责计算当前用户最终应该使用哪套配置：
+
+1. 读取当前登录用户的 RuoYi 角色。
+2. 如果用户角色包含 `common`，直接读取平台配置。
+3. 如果用户角色包含 `admin` 或 `editor`，先查个人配置。
+4. 如果个人配置完整，则使用个人配置。
+5. 如果个人配置不存在或不完整，则回退平台配置。
+6. 如果平台配置也不存在，则返回“平台默认模型未配置”的明确错误。
+
+关键点是：聊天接口、知识库解析接口、Embedding 生成逻辑、Rerank 逻辑不能再只依赖当前 tenant 自己的默认模型字段，而应该通过统一方法获取最终模型配置。
+
+### 四、建议接口设计
+
+平台配置接口：
+
+```text
+GET    /api/v1/platform/model-config
+PUT    /api/v1/platform/model-config
+```
+
+用途：
+
+- `GET`：管理员查看当前平台默认模型配置；`editor` 可只读查看；`common` 可以不开放或只返回必要展示信息。
+- `PUT`：仅管理员可调用，用于保存平台默认模型配置。
+
+请求体示例：
+
+```json
+{
+  "chat_model": "deepseek-chat",
+  "chat_factory": "DeepSeek",
+  "embedding_model": "bge-m3",
+  "embedding_factory": "BAAI",
+  "rerank_model": "bge-reranker-v2-m3",
+  "rerank_factory": "BAAI",
+  "model_params": {
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "max_tokens": 4096
+  },
+  "enabled": true
+}
+```
+
+返回体示例：
+
+```json
+{
+  "code": 0,
+  "data": {
+    "chat_model": "deepseek-chat",
+    "chat_factory": "DeepSeek",
+    "embedding_model": "bge-m3",
+    "embedding_factory": "BAAI",
+    "rerank_model": "bge-reranker-v2-m3",
+    "rerank_factory": "BAAI",
+    "model_params": {
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "max_tokens": 4096
+    },
+    "enabled": true,
+    "updated_by": "admin",
+    "update_time": "2026-06-30 10:00:00"
+  }
+}
+```
+
+最终生效配置接口：
+
+```text
+GET /api/v1/models/default/effective
+```
+
+用途：
+
+- 前端进入聊天、知识库配置、个人模型配置页时，可以查询当前用户实际会使用的模型配置。
+- 后端聊天接口也应该复用同一套服务逻辑，不应该只依赖前端传参。
+
+返回体建议包含配置来源：
+
+```json
+{
+  "code": 0,
+  "data": {
+    "source": "platform",
+    "editable": false,
+    "role": "common",
+    "chat_model": "deepseek-chat",
+    "chat_factory": "DeepSeek",
+    "embedding_model": "bge-m3",
+    "embedding_factory": "BAAI",
+    "rerank_model": "bge-reranker-v2-m3",
+    "rerank_factory": "BAAI",
+    "model_params": {
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "max_tokens": 4096
+    }
+  }
+}
+```
+
+字段说明：
+
+| 字段 | 含义 |
+| --- | --- |
+| source | 配置来源，`personal` 表示个人配置，`platform` 表示平台配置 |
+| editable | 当前用户是否可以编辑当前配置 |
+| role | 当前用户在模型配置场景下的角色标识 |
+| chat_model | 实际使用的聊天模型 |
+| chat_factory | 聊天模型供应商 |
+| embedding_model | 实际使用的向量模型 |
+| embedding_factory | 向量模型供应商 |
+| rerank_model | 实际使用的重排模型 |
+| rerank_factory | 重排模型供应商 |
+| model_params | 实际生效的模型参数 |
+
+### 五、前端页面实现思路
+
+前端需要新增或改造一个“模型配置”页面，但页面展示要按角色区分。
+
+建议入口放在系统设置或模型设置模块中，页面内部按权限展示：
+
+| 用户角色 | 页面能力 |
+| --- | --- |
+| `admin` | 可维护平台模型配置，也可维护个人模型配置 |
+| `editor` | 可查看平台模型配置，可维护个人模型配置 |
+| `common` | 不展示模型配置入口，或进入后只展示只读的平台配置说明 |
+
+页面结构建议：
+
+```text
+模型配置
+├── 平台配置
+│   ├── 聊天模型
+│   ├── 向量模型
+│   ├── 重排模型
+│   ├── 默认参数
+│   └── 保存按钮
+└── 个人配置
+    ├── 是否启用个人配置
+    ├── 聊天模型
+    ├── 向量模型
+    ├── 重排模型
+    ├── 默认参数
+    └── 保存按钮
+```
+
+前端需要重点处理：
+
+1. 登录后从用户信息中拿到 RuoYi 角色，例如 `common`、`editor`、`admin`。
+2. 根据角色决定是否显示模型配置入口。
+3. 进入页面时调用 `GET /api/v1/models/default/effective` 展示当前生效配置。
+4. 管理员进入平台配置页时调用 `GET /api/v1/platform/model-config` 回显配置。
+5. 管理员保存平台配置时调用 `PUT /api/v1/platform/model-config`。
+6. `common` 用户不展示保存按钮，不允许修改模型供应商、API Key、模型参数。
+7. 聊天页面不要求普通用户先配置模型，只要后端有效配置存在，就可以直接发起对话。
+
+### 六、权限控制要点
+
+权限不能只靠前端隐藏按钮，后端也必须校验。
+
+后端规则建议：
+
+- `common`：只能读取最终生效配置，不能保存平台配置，不能保存个人配置。
+- `editor`：可以保存个人模型配置，不能保存平台模型配置。
+- `admin`：可以保存平台模型配置，也可以保存个人模型配置。
+
+如果调用方越权，接口应返回明确错误，例如：
+
+```json
+{
+  "code": 403,
+  "message": "当前角色无权修改平台模型配置"
+}
+```
+
+### 七、和现有 tenant 默认模型的关系
+
+现有 RAGFlow 中，很多地方依赖 `tenant.llm_id`、`tenant.embd_id` 等字段判断默认模型。平台公共配置改造后，不建议立刻删除这些字段。
+
+兼容策略：
+
+1. 保留现有 tenant 默认模型字段，继续支持已有个人配置。
+2. 新增平台配置作为兜底配置。
+3. 读取默认模型时统一走“有效配置”服务。
+4. 老用户已有 tenant 模型配置时，视为个人配置。
+5. 新用户没有 tenant 模型配置时，自动使用平台配置。
+
+这样可以避免破坏已有用户的知识库、文件解析和聊天配置，同时让新用户不再被模型配置阻塞。
+
+### 八、验证点
+
+开发完成后至少验证以下场景：
+
+1. 管理员配置平台默认聊天模型和向量模型后，新注册普通用户可以直接聊天。
+2. `common` 用户看不到模型配置入口，直接聊天时使用平台配置。
+3. `editor` 用户可以配置个人模型，聊天时优先使用个人模型。
+4. `editor` 用户删除或停用个人配置后，自动回退平台配置。
+5. 平台配置缺失时，普通用户聊天返回明确错误，提示管理员配置平台模型。
+6. 后端接口拒绝 `common` 用户保存平台配置或个人配置。
+7. 旧用户已有 tenant 默认模型时，继续按旧个人配置生效，不被平台配置覆盖。
+
+一句话总结：平台公共配置的目标是把“能不能聊天”从普通用户身上拿走，交给管理员统一维护；普通用户只负责使用，特殊角色才拥有个性化配置能力。
+
+## RuoYi 登录接入实现思路
+
+### 一、为什么要用 RuoYi 登录替代 RAGFlow 登录
+
+RAGFlow 原生登录更适合独立系统使用，但当前项目已经引入 RuoYi 作为企业后台基础能力，用户、部门、角色、权限都应该以 RuoYi 为准。
+
+因此登录体系的目标是：
+
+1. RuoYi 负责账号、密码、角色、部门、状态、手机号、警号等基础身份信息。
+2. RAGFlow 不再单独维护一套独立登录账号体系，只保留和 AI 业务相关的用户映射。
+3. 用户登录入口仍然可以是 RAGFlow 前端登录页，但认证动作由 RAGFlow 后端转交给 RuoYi。
+4. RAGFlow 登录成功后创建自己的登录态，用于访问 RAGFlow 的知识库、文件、聊天、API Token 等业务接口。
+5. 旧 RAGFlow 用户数据必须兼容，不能因为切换登录方式导致原来的知识库、文件、API Token 挂到另一个新账号下面。
+
+一句话理解：RuoYi 是身份源，RAGFlow 是业务系统；RAGFlow 登录时向 RuoYi 验证身份，再把 RuoYi 用户映射成本系统内部用户。
+
+### 二、前端登录接口应该怎么走
+
+前端登录页不建议直接调用 RuoYi 的 `/auth/login`，而是继续调用 RAGFlow 原来的登录接口，例如：
+
+```text
+POST /api/v1/auth/login
+```
+
+这样做的原因是：
+
+1. RAGFlow 后端需要拿到 RuoYi 登录结果后，创建或匹配 RAGFlow 内部用户。
+2. RAGFlow 后端需要生成自己的 token / session，用来访问 RAGFlow 原有接口。
+3. RAGFlow 后端需要维护用户和知识库、文件、聊天记录、API Token 等业务数据的关联。
+4. 如果前端直接登录 RuoYi，RAGFlow 后端无法完成用户映射和本系统登录态创建。
+
+所以正确链路是：
+
+```text
+RAGFlow 前端登录页
+        |
+        v
+RAGFlow /api/v1/auth/login
+        |
+        v
+RuoYi /auth/login
+        |
+        v
+RuoYi /system/user/getInfo
+        |
+        v
+RAGFlow 匹配或创建内部用户
+        |
+        v
+返回 RAGFlow token / session 给前端
+```
+
+### 三、service_conf.yaml 配置方式
+
+RAGFlow 后端通过配置决定认证提供方。如果要启用 RuoYi 登录，配置示例：
+
+```yaml
+authentication:
+  provider: ruoyi
+  ruoyi:
+    base_url: 'http://127.0.0.1:19999/api'
+    login_path: '/auth/login'
+    userinfo_path: '/system/user/getInfo'
+    logout_path: '/auth/logout'
+    timeout: 5
+```
+
+字段含义：
+
+| 字段 | 含义 |
+| --- | --- |
+| provider | 当前认证提供方，设置为 `ruoyi` 时启用 RuoYi 登录 |
+| base_url | RuoYi 网关或 Nginx 代理后的统一 API 地址 |
+| login_path | RuoYi 登录接口路径 |
+| userinfo_path | RuoYi 当前用户信息接口路径 |
+| logout_path | RuoYi 登出接口路径 |
+| timeout | 调用 RuoYi 接口的超时时间，单位秒 |
+
+本地开发时，如果 Nginx 把 RuoYi 代理到了 `127.0.0.1:19999/api`，就使用本地地址；如果连接远程 RuoYi，则换成远程网关地址。
+
+### 四、登录处理流程
+
+RAGFlow 后端登录接口收到用户名和密码后，按以下流程处理：
+
+1. 读取 `service_conf.yaml` 中的 `authentication.provider`。
+2. 如果 provider 是 `ruoyi`，不走 RAGFlow 原生密码校验。
+3. 调用 RuoYi 登录接口：
+
+```text
+POST {base_url}{login_path}
+```
+
+4. RuoYi 登录成功后返回 RuoYi token。
+5. RAGFlow 使用该 token 调用 RuoYi 用户信息接口：
+
+```text
+GET {base_url}{userinfo_path}
+Authorization: Bearer <ruoyi_token>
+```
+
+6. RAGFlow 从 `getInfo` 返回结果中读取 `user`、`roles`、`permissions`、`dept` 等信息。
+7. RAGFlow 根据字段映射规则匹配或创建本系统内部用户。
+8. RAGFlow 生成自己的登录 token / session，返回给前端。
+9. 前端后续访问 RAGFlow 知识库、聊天、文件等接口时，继续使用 RAGFlow 返回的登录态。
+
+### 五、字段映射关系
+
+当前约定的字段映射如下：
+
+| RAGFlow 字段 | RuoYi 字段 | 说明 |
+| --- | --- | --- |
+| `idCard` | `sys_user.user_name` | 身份证号或统一登录标识，也是登录名，必须唯一 |
+| `name` | `sys_user.nick_name` | 用户姓名或昵称 |
+| `orgCode` | `sys_user.dept_id` | 用户所属部门 |
+| `jh` | `sys_user.police_no` | 警号 |
+| `phone` | `sys_user.phonenumber` | 手机号 |
+| `ruoyi_user_id` | `sys_user.user_id` | RuoYi 用户主键，用于稳定绑定 |
+
+关键要求：
+
+1. `sys_user.user_name` 必须保证唯一。
+2. RAGFlow 中要保存 `ruoyi_user_id`，避免后续只靠姓名、手机号等易变字段关联。
+3. 登录名仍按 `idCard` 语义理解，但在 RuoYi 中对应的是 `user_name`。
+4. RuoYi 的 `name` 不作为主键，只同步到 RAGFlow 的展示字段。
+
+### 六、旧用户兼容策略
+
+这是切换 RuoYi 登录时最重要的部分。
+
+之前 RAGFlow 已经按旧的 `idCard` 登录逻辑创建过用户，这些用户下面可能已经有：
+
+- 知识库
+- 上传文件
+- 文件切片
+- 聊天记录
+- API Token
+- 模型配置
+
+如果切换到 RuoYi 登录后直接创建一个新用户，会导致原来的知识库、文件和 Token 仍然挂在旧用户下面，用户登录后看不到自己的历史数据。
+
+因此匹配规则必须是：
+
+1. 优先按 `ruoyi_user_id == sys_user.user_id` 查找 RAGFlow 用户。
+2. 如果没有找到，再按 `idCard == sys_user.user_name` 查找旧 RAGFlow 用户。
+3. 如果通过 `idCard` 找到旧用户，就补写 `ruoyi_user_id`。
+4. 只有前两步都没有找到时，才创建新的 RAGFlow 用户。
+
+伪代码：
+
+```text
+ruoyi_user = getInfo(token).user
+
+ragflow_user = find_by_ruoyi_user_id(ruoyi_user.user_id)
+
+if not ragflow_user:
+    ragflow_user = find_by_idCard(ruoyi_user.user_name)
+    if ragflow_user:
+        ragflow_user.ruoyi_user_id = ruoyi_user.user_id
+        update_user_mapping(ragflow_user)
+
+if not ragflow_user:
+    ragflow_user = create_user_from_ruoyi(ruoyi_user)
+```
+
+这样可以保证旧用户登录后仍然回到原来的 RAGFlow 账号，不会丢失历史业务数据。
+
+### 七、角色和部门信息的使用
+
+RuoYi 登录接入后，RAGFlow 可以从 RuoYi 用户信息中拿到角色和部门，为后续权限控制打基础。
+
+典型用途包括：
+
+1. 判断用户是否为 `common`、`editor`、`admin`。
+2. 控制普通用户是否允许配置个人模型。
+3. 控制知识库是否按角色、部门、人员可见。
+4. 控制部门授权是否包含下级部门。
+5. 在 RAGFlow 用户表中缓存必要的部门和角色快照，减少每次业务请求都调用 RuoYi 的压力。
+
+注意：RuoYi 仍然是组织和角色的权威来源；RAGFlow 可以缓存，但不能把缓存当成最终管理入口。
+
+### 八、注册入口的处理
+
+RAGFlow 原来有隐藏注册入口，例如登录页按 `Ctrl + I` 进入注册页。
+
+启用 RuoYi 登录后，这个入口不应该再作为正式用户来源，因为它只会创建 RAGFlow 用户，不会同步创建 RuoYi 用户。
+
+建议策略：
+
+1. 生产环境禁用 RAGFlow 自注册入口。
+2. 用户新增、停用、改密码、分配角色、调整部门都在 RuoYi 中完成。
+3. RAGFlow 只在用户首次通过 RuoYi 登录成功后，自动创建或绑定内部用户。
+4. 如果保留注册入口，只能作为开发调试或特殊内部工具，不能作为正式账号来源。
+
+### 九、登出处理
+
+登出时建议同时处理两层登录态：
+
+1. 清理 RAGFlow 自己的 token / session。
+2. 如果当前保存了 RuoYi token，可以调用 RuoYi 登出接口：
+
+```text
+POST {base_url}{logout_path}
+Authorization: Bearer <ruoyi_token>
+```
+
+如果 RuoYi token 没有持久保存，至少要保证 RAGFlow 本地登录态被清理。
+
+### 十、验证点
+
+RuoYi 登录改造完成后至少验证：
+
+1. 使用 RuoYi 中存在的账号密码可以登录 RAGFlow。
+2. RuoYi 密码错误时，RAGFlow 登录失败并返回明确错误。
+3. RuoYi 禁用用户不能登录 RAGFlow。
+4. 首次登录的新 RuoYi 用户，会在 RAGFlow 中创建内部用户。
+5. 已存在旧 RAGFlow 用户时，能通过 `idCard == sys_user.user_name` 命中旧用户，并补写 `ruoyi_user_id`。
+6. 旧用户登录后仍能看到原来的知识库、文件、聊天和 API Token。
+7. 前端后续业务接口使用的是 RAGFlow token / session，而不是直接拿 RuoYi token 调 RAGFlow。
+8. RuoYi 角色为 `common` 的用户进入系统后，能按普通用户权限使用 RAGFlow。
+9. RuoYi 角色为 `editor` 或 `admin` 的用户，能按特殊角色权限使用模型配置等能力。
+
+一句话总结：RuoYi 登录改造的核心不是“把登录接口地址换一下”，而是让 RuoYi 做身份认证源，让 RAGFlow 做业务账号映射和登录态承接，并通过兼容匹配保护旧用户已有数据。

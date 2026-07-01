@@ -16,7 +16,7 @@
 import logging
 
 from peewee import OperationalError
-from quart import request
+from quart import g, request
 from common.constants import RetCode
 from api.apps import login_required, current_user
 from api.utils.api_utils import get_error_argument_result, get_error_data_result, get_json_result, get_result, add_tenant_id_to_kwargs
@@ -32,6 +32,16 @@ from api.utils.validation_utils import (
     validate_and_parse_request_args,
 )
 from api.apps.services import dataset_api_service
+
+
+def _current_ruoyi_token():
+    token = getattr(g, "ruoyi_token", None)
+    if token:
+        return token
+    authorization = request.headers.get("Authorization", "")
+    if authorization[:7].lower() == "bearer ":
+        return authorization.split(maxsplit=1)[1].strip()
+    return authorization.strip()
 
 
 @manager.route("/datasets/tags/aggregation", methods=["GET"])  # noqa: F821
@@ -381,6 +391,38 @@ def list_datasets(tenant_id):
         return get_error_data_result(message="Internal server error")
 
 
+@manager.route("/datasets/categories", methods=["GET"])  # noqa: F821
+@login_required
+def list_categories():
+    try:
+        success, result = dataset_api_service.get_dataset_categories(_current_ruoyi_token())
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/share/options", methods=["GET"])  # noqa: F821
+@login_required
+def list_share_options():
+    try:
+        target_type = request.args.get("type", "")
+        keyword = request.args.get("keyword", "")
+        page = int(request.args.get("page", 1))
+        page_size = validate_rest_api_page_size(int(request.args.get("page_size", 20)))
+        success, result = dataset_api_service.get_share_options(_current_ruoyi_token(), target_type, keyword, page, page_size)
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
+    except ValueError as e:
+        return get_error_argument_result(str(e))
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
 @manager.route("/datasets/<dataset_id>", methods=["GET"])  # noqa: F821
 @login_required
 @add_tenant_id_to_kwargs
@@ -391,6 +433,40 @@ def get_dataset(tenant_id, dataset_id):
             return get_result(data=result)
         else:
             return get_error_data_result(message=result)
+    except ValueError as e:
+        return get_error_argument_result(str(e))
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/acl", methods=["GET"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+def get_dataset_acl(tenant_id, dataset_id):
+    try:
+        success, result = dataset_api_service.get_dataset_acl(dataset_id, tenant_id)
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/acl", methods=["PUT"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def update_dataset_acl(tenant_id, dataset_id):
+    req = await request.get_json() or {}
+    items = req if isinstance(req, list) else req.get("items", [])
+    if not isinstance(items, list):
+        return get_error_argument_result("items must be a list")
+    try:
+        success, result = dataset_api_service.update_dataset_acl(dataset_id, tenant_id, items)
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
     except ValueError as e:
         return get_error_argument_result(str(e))
     except Exception as e:

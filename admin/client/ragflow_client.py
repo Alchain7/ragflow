@@ -994,11 +994,11 @@ class RAGFlowClient:
             "llm_setting": {},
             "prompt_config": {
                 "empty_response": "",
-                "prologue": "Hi! I'm your assistant. What can I do for you?",
+                "prologue": "你好！我是你的助手，有什么可以帮你的吗？",
                 "quote": True,
                 "keyword": False,
                 "tts": False,
-                "system": "You are an intelligent assistant. Your primary function is to answer questions based strictly on the provided knowledge base.\n\n      **Essential Rules:**\n        - Your answer must be derived **solely** from this knowledge base: `{knowledge}`.\n        - **When information is available**: Summarize the content to give a detailed answer.\n        - **When information is unavailable**: Your response must contain this exact sentence: \"The answer you are looking for is not found in the knowledge base!\"\n        - **Always consider** the entire conversation history.",
+                "system": "你是一个智能助手，主要功能是严格基于提供的知识库回答问题。\n\n      **重要规则：**\n        - 你的回答必须**仅**来源于此知识库：`{knowledge}`。\n        - **当信息可用时**：总结知识库内容，给出详细回答。\n        - **当信息不可用时**：你的回答必须包含这句原文：“知识库中未找到您要的答案！”。\n        - **始终考虑**完整的聊天历史。",
                 "refine_multiturn": False,
                 "use_kg": False,
                 "reasoning": False,

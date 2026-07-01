@@ -2,13 +2,14 @@ from copy import deepcopy
 
 
 GENERAL_CHAT_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. Answer the user's question directly and "
-    "clearly. Use the conversation history when it is relevant."
+    "你是渝警千问智能助手，请直接、准确、清晰地回答用户问题。"
+    "若信息不足，请说明需要补充的信息。"
 )
 
 KNOWLEDGE_PARAMETER_KEY = "knowledge"
 KNOWLEDGE_PARAMETER = {"key": KNOWLEDGE_PARAMETER_KEY, "optional": False}
 KNOWLEDGE_EMPTY_ANSWER_MARKERS = (
+    "知识库中未找到相关内容",
     "知识库中未找到您要的答案",
     "在知识库中未找到您要寻找的答案",
     "The answer you are looking for is not found in the knowledge base",
@@ -56,7 +57,6 @@ def normalize_prompt_config_for_kb_mode(
         stale_knowledge_prompt = _has_knowledge_placeholder(next_config) or _has_knowledge_parameter(next_config)
         next_config["parameters"] = _without_knowledge_parameter(next_config.get("parameters", []))
         next_config["empty_response"] = ""
-        next_config["quote"] = False
         next_config["use_kg"] = False
         next_config["toc_enhance"] = False
         if stale_knowledge_prompt or not next_config.get("system", "").strip():
@@ -66,7 +66,6 @@ def normalize_prompt_config_for_kb_mode(
     if rag_system_prompt and "{knowledge}" not in next_config.get("system", ""):
         next_config["system"] = rag_system_prompt
     next_config["parameters"] = _ensure_knowledge_parameter(next_config.get("parameters", []))
-    next_config["quote"] = True
     return next_config
 
 

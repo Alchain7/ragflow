@@ -25,6 +25,12 @@ from quart_cors import cors
 from common.constants import StatusEnum, RetCode
 from api.db.db_models import close_connection, APIToken
 from api.db.services import UserService
+from api.apps.services.ruoyi_auth_service import (
+    has_jwt_shape,
+    is_ruoyi_auth_enabled,
+    resolve_ruoyi_user_from_token,
+    strip_bearer_prefix,
+)
 from api.utils.json_encode import CustomJSONEncoder
 from api.utils import commands
 
@@ -32,12 +38,14 @@ from quart_auth import Unauthorized as QuartAuthUnauthorized
 from werkzeug.exceptions import Unauthorized as WerkzeugUnauthorized
 from quart_schema import QuartSchema
 from common import settings
+from common.nltk_utils import configure_nltk_data_path
 from api.utils.api_utils import server_error_response, get_json_result
 from api.constants import API_VERSION
 from common.exceptions import ModelException
 from common.misc_utils import get_uuid
 
 settings.init_settings()
+configure_nltk_data_path()
 
 __all__ = ["app"]
 
@@ -143,6 +151,12 @@ def _load_user_from_session():
     return user
 
 
+def _load_user_from_session_if_allowed(auth_types):
+    if AUTH_JWT not in auth_types or is_ruoyi_auth_enabled():
+        return None
+    return _load_user_from_session()
+
+
 def _load_user(auth_types=None):
     explicit_auth_types = auth_types is not None
     auth_types = _normalize_auth_types(auth_types)
@@ -152,14 +166,14 @@ def _load_user(auth_types=None):
     # No Authorization header, try to load user from session cookie if JWT auth is allowed
     authorization = request.headers.get("Authorization")
     if not authorization:
-        return _load_user_from_session() if AUTH_JWT in auth_types else None
+        return _load_user_from_session_if_allowed(auth_types)
 
     # Extract auth_token based on whether Authorization starts with "bearer" (case-insensitive)
     if authorization[:7].lower() == "bearer ":
         parts = authorization.split(maxsplit=1)
         if len(parts) < 2:
             logging.warning("Authorization header has invalid bearer format")
-            return _load_user_from_session() if AUTH_JWT in auth_types else None
+            return _load_user_from_session_if_allowed(auth_types)
         auth_token = parts[1]
     else:
         auth_token = authorization
@@ -185,27 +199,38 @@ def _load_user(auth_types=None):
 
     # Try JWT decoding
     if AUTH_JWT in auth_types:
+        if is_ruoyi_auth_enabled() and has_jwt_shape(auth_token):
+            try:
+                user, ruoyi_payload = resolve_ruoyi_user_from_token(auth_token)
+                g.auth_type = AUTH_JWT
+                g.user = user
+                g.ruoyi_token = strip_bearer_prefix(auth_token)
+                g.ruoyi_user_payload = ruoyi_payload
+                return user
+            except Exception as e_ruoyi:
+                logging.warning(f"load_user from ruoyi token got exception {e_ruoyi}")
+
         try:
             jwt = Serializer(secret_key=settings.get_secret_key())
             access_token = str(jwt.loads(auth_token))
 
             if not access_token or not access_token.strip():
                 logging.warning("Authentication attempt with empty access token")
-                return _load_user_from_session()
+                return _load_user_from_session_if_allowed(auth_types)
 
             if len(access_token.strip()) < 32:
                 logging.warning(f"Authentication attempt with invalid token format: {len(access_token)} chars")
-                return _load_user_from_session()
+                return _load_user_from_session_if_allowed(auth_types)
 
             user = UserService.query(access_token=access_token, status=StatusEnum.VALID.value)
             if user:
                 if not user[0].access_token or not user[0].access_token.strip():
                     logging.warning(f"User {user[0].email} has empty access_token in database")
-                    return _load_user_from_session()
+                    return _load_user_from_session_if_allowed(auth_types)
                 g.auth_type = AUTH_JWT
                 g.user = user[0]
                 return user[0]
-            return _load_user_from_session()
+            return _load_user_from_session_if_allowed(auth_types)
         except Exception as e_jwt:
             logging.warning(f"load_user from jwt got exception {e_jwt}")
 
@@ -218,7 +243,7 @@ def _load_user(auth_types=None):
                 if user:
                     if not user[0].access_token or not user[0].access_token.strip():
                         logging.warning(f"User {user[0].email} has empty access_token in database")
-                        return _load_user_from_session() if AUTH_JWT in auth_types else None
+                        return _load_user_from_session_if_allowed(auth_types)
                     g.auth_type = AUTH_API
                     g.user = user[0]
                     return user[0]
@@ -228,7 +253,7 @@ def _load_user(auth_types=None):
         except Exception as e_api_token:
             logging.warning(f"load_user from api token got exception {e_api_token}")
 
-    return _load_user_from_session() if AUTH_JWT in auth_types else None
+    return _load_user_from_session_if_allowed(auth_types)
 
 
 current_user = LocalProxy(_load_user)

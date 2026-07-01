@@ -22,13 +22,16 @@ from api.db.joint_services.tenant_model_service import get_model_config_from_pro
 from common.constants import PAGERANK_FLD
 from common import settings
 from api.db.db_models import File
+from api.db.services.department_service import MissingDepartmentError, UserDepartmentService
 from api.db.services.document_service import DocumentService, queue_raptor_o_graphrag_tasks
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
+from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.connector_service import Connector2KbService
 from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, TaskService
 from api.db.services.user_service import TenantService, UserService, UserTenantService
+from api.apps.services.ruoyi_directory_service import list_knowledgebase_categories, search_share_options
 from common.constants import FileSource, StatusEnum
 from api.utils.api_utils import deep_merge, get_parser_config, remap_dictionary_keys, verify_embedding_availability
 
@@ -51,6 +54,34 @@ _INDEX_TYPE_TO_DISPLAY_NAME = {
     "raptor": "RAPTOR",
     "mindmap": "Mindmap",
 }
+
+
+def _list_arg(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [str(value).strip()] if str(value).strip() else []
+
+
+def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
+    is_owner = data.get("tenant_id") == tenant_id
+    data["is_owner"] = is_owner
+    data["readonly"] = not is_owner
+    owner_id = data.get("tenant_id") or ""
+    owner_name = data.get("nickname") or ""
+    if is_owner:
+        data["source_type"] = "self"
+        data["source_label"] = "自建"
+        data["shared_by"] = {"id": "", "name": ""}
+    else:
+        shared_by_name = owner_name or "他人"
+        data["source_type"] = "shared"
+        data["source_label"] = f"{shared_by_name}分享"
+        data["shared_by"] = {"id": owner_id, "name": shared_by_name}
+    return data
 
 
 async def create_dataset(tenant_id: str, req: dict):
@@ -83,6 +114,10 @@ async def create_dataset(tenant_id: str, req: dict):
         parser_cfg["enable_metadata"] = auto_meta.get("enabled", True)
         req["parser_config"] = parser_cfg
     req.update(ext_fields)
+    try:
+        req.update(UserDepartmentService.required_department_fields(tenant_id))
+    except MissingDepartmentError as exc:
+        return False, str(exc)
 
     e, create_dict = KnowledgebaseService.create_with_name(name=req.pop("name", None), tenant_id=tenant_id, parser_id=req.pop("parser_id", None), **req)
 
@@ -106,6 +141,7 @@ async def create_dataset(tenant_id: str, req: dict):
     if not ok:
         return False, "Dataset created failed"
     response_data = remap_dictionary_keys(k.to_dict())
+    _decorate_dataset_response(response_data, tenant_id)
     return True, response_data
 
 
@@ -175,6 +211,7 @@ async def delete_datasets(tenant_id: str, ids: list = None, delete_all: bool = F
         if not KnowledgebaseService.delete_by_id(kb_id):
             errors.append(f"Delete dataset error for {kb_id}")
             continue
+        KnowledgebaseAclService.delete_by_kb_id(kb_id)
         success_count += 1
 
     if not errors:
@@ -208,6 +245,7 @@ def get_dataset(dataset_id: str, tenant_id: str):
     response_data = remap_dictionary_keys(kb.to_dict())
     response_data["size"] = DocumentService.get_total_size_by_kb_id(dataset_id)
     response_data["connectors"] = list(Connector2KbService.list_connectors(dataset_id))
+    _decorate_dataset_response(response_data, tenant_id)
     return True, response_data
 
 
@@ -353,6 +391,7 @@ async def update_dataset(tenant_id: str, dataset_id: str, req: dict):
 
     response_data = remap_dictionary_keys(k.to_dict())
     response_data["connectors"] = connectors
+    _decorate_dataset_response(response_data, tenant_id)
     return True, response_data
 
 
@@ -371,6 +410,13 @@ def list_datasets(tenant_id: str, args: dict):
     ext_fields = args.get("ext", {})
     parser_id = ext_fields.get("parser_id")
     keywords = ext_fields.get("keywords", "")
+    category = ext_fields.get("category") or args.get("category")
+    department_id = ext_fields.get("department_id") or args.get("department_id")
+    acl_target_type = ext_fields.get("acl_target_type") or args.get("acl_target_type")
+    acl_target_id = ext_fields.get("acl_target_id") or args.get("acl_target_id")
+    source_scope = (ext_fields.get("source_scope") or args.get("source_scope") or "").strip().lower() or None
+    owner_ids = _list_arg(ext_fields.get("owner_ids") or args.get("owner_ids"))
+    shared_by_ids = _list_arg(ext_fields.get("shared_by_ids") or args.get("shared_by_ids"))
     orderby = args.get("orderby", "create_time")
     desc_arg = args.get("desc", "true")
     if isinstance(desc_arg, str):
@@ -389,20 +435,77 @@ def list_datasets(tenant_id: str, args: dict):
         kbs = KnowledgebaseService.get_kb_by_name(name, tenant_id)
         if not kbs:
             return False, f"User '{tenant_id}' lacks permission for dataset '{name}'"
-    if ext_fields.get("owner_ids", []):
-        tenant_ids = ext_fields["owner_ids"]
+    if source_scope and source_scope not in {"self", "shared", "shared_out"}:
+        return False, f"Invalid dataset source_scope: {source_scope}"
+    if shared_by_ids:
+        source_scope = source_scope or "shared"
+        owner_ids = shared_by_ids
+    if source_scope in {"self", "shared_out"}:
+        owner_ids = [tenant_id]
+
+    if owner_ids:
+        tenant_ids = owner_ids
     else:
         tenants = TenantService.get_joined_tenants_by_user_id(tenant_id)
         tenant_ids = [m["tenant_id"] for m in tenants]
-    kbs, total = KnowledgebaseService.get_list(tenant_ids, tenant_id, page, page_size, orderby, desc, kb_id, name, keywords, parser_id)
+    try:
+        kbs, total = KnowledgebaseService.get_list(
+            tenant_ids,
+            tenant_id,
+            page,
+            page_size,
+            orderby,
+            desc,
+            kb_id,
+            name,
+            keywords,
+            parser_id,
+            category,
+            department_id=department_id,
+            acl_target_type=acl_target_type,
+            acl_target_id=acl_target_id,
+            owner_ids=owner_ids or None,
+            source_scope=source_scope,
+            shared_by_ids=shared_by_ids or None,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+    categories = list_knowledgebase_categories()
+    category_labels = {item["value"]: item["label"] for item in categories}
     users = UserService.get_by_ids([m["tenant_id"] for m in kbs])
     user_map = {m.id: m.to_dict() for m in users}
     response_data_list = []
     for kb in kbs:
         user_dict = user_map.get(kb["tenant_id"], {})
-        kb.update({"nickname": user_dict.get("nickname", ""), "tenant_avatar": user_dict.get("avatar", "")})
-        response_data_list.append(remap_dictionary_keys(kb))
+        kb.update({
+            "nickname": user_dict.get("nickname", ""),
+            "tenant_avatar": user_dict.get("avatar", ""),
+            "category_label": category_labels.get(kb.get("category"), kb.get("category") or ""),
+        })
+        response_data_list.append(_decorate_dataset_response(remap_dictionary_keys(kb), tenant_id))
     return True, {"data": response_data_list, "total": total}
+
+
+def get_dataset_categories(ruoyi_token: str | None = None):
+    return True, list_knowledgebase_categories(ruoyi_token)
+
+
+def get_share_options(ruoyi_token: str, target_type: str, keyword: str = "", page: int = 1, page_size: int = 20):
+    if not ruoyi_token:
+        return False, "RuoYi token is required"
+    return True, search_share_options(target_type, ruoyi_token, keyword, page, page_size)
+
+
+def get_dataset_acl(dataset_id: str, tenant_id: str):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+        return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    return True, KnowledgebaseAclService.list_by_kb_id(dataset_id)
+
+
+def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict]):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+        return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    return True, KnowledgebaseAclService.replace_by_kb_id(dataset_id, items or [], tenant_id)
 
 
 async def get_knowledge_graph(dataset_id: str, tenant_id: str):
@@ -454,7 +557,7 @@ def delete_knowledge_graph(dataset_id: str, tenant_id: str):
     :param tenant_id: tenant ID
     :return: (success, result) or (success, error_message)
     """
-    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
         return False, "No authorization."
     _, kb = KnowledgebaseService.get_by_id(dataset_id)
     from rag.nlp import search
@@ -486,7 +589,7 @@ def run_index(dataset_id: str, tenant_id: str, index_type: str):
 
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
-    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -686,7 +789,7 @@ def delete_tags(dataset_id: str, tenant_id: str, tags: list[str]):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -808,7 +911,7 @@ def delete_index(dataset_id: str, tenant_id: str, index_type: str, wipe: bool = 
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -859,7 +962,7 @@ def run_embedding(dataset_id: str, tenant_id: str):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -901,7 +1004,7 @@ def rename_tag(dataset_id: str, tenant_id: str, from_tag: str, to_tag: str):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)

@@ -31,6 +31,7 @@ from common.constants import LLMType, ParserType, StatusEnum
 from api.db.db_models import DB, Dialog
 from api.db.services.common_service import CommonService
 from api.db.services.doc_metadata_service import DocMetadataService
+from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.langfuse_service import TenantLangfuseService
 from api.db.services.llm_service import LLMBundle
@@ -53,6 +54,49 @@ from rag.utils.tavily_conn import Tavily
 from rag.utils.tts_cache import synthesize_with_cache
 from common.string_utils import remove_redundant_spaces
 from common import settings
+
+
+RUNTIME_LLM_TENANT_FIELD = "_runtime_llm_tenant_id"
+RUNTIME_RERANK_TENANT_FIELD = "_runtime_rerank_tenant_id"
+
+
+def _runtime_model_tenant_id(dialog, runtime_field):
+    return getattr(dialog, runtime_field, None) or getattr(dialog, "tenant_id")
+
+
+def _runtime_chat_tenant_id(dialog):
+    return _runtime_model_tenant_id(dialog, RUNTIME_LLM_TENANT_FIELD)
+
+
+def _runtime_rerank_tenant_id(dialog):
+    return _runtime_model_tenant_id(dialog, RUNTIME_RERANK_TENANT_FIELD)
+
+
+def _optional_tts_model(tenant_id, *, trace_context=None, langfuse_session_id=None):
+    try:
+        default_tts_model = get_tenant_default_model_by_type(tenant_id, LLMType.TTS)
+        if not default_tts_model:
+            logger.warning("TTS is enabled but no default TTS model is configured; continuing without audio.")
+            return None
+        return LLMBundle(tenant_id, default_tts_model, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
+    except Exception as e:
+        logger.warning("TTS is enabled but unavailable: %s; continuing without audio.", e)
+        return None
+
+
+def _is_rerank_unavailable_error(exc):
+    return "rerank" in str(exc).lower()
+
+
+async def _retrieve_with_optional_rerank(retriever, *args, rerank_mdl=None, **kwargs):
+    try:
+        return await retriever.retrieval(*args, rerank_mdl=rerank_mdl, **kwargs)
+    except Exception as e:
+        if not rerank_mdl or not _is_rerank_unavailable_error(e):
+            raise
+        logger.warning("Rerank model is unavailable: %s; retrying retrieval without rerank.", e)
+        return await retriever.retrieval(*args, rerank_mdl=None, **kwargs)
+
 
 def _chunk_kb_id_for_doc(row_dict, kb_ids, doc_id):
     if len(kb_ids or []) == 1:
@@ -288,7 +332,8 @@ class DialogService(CommonService):
 
 
 async def async_chat_solo(dialog, messages, stream=True, session_id=None):
-    llm_types = get_model_type_by_name(dialog.tenant_id, dialog.llm_id)
+    chat_tenant_id = _runtime_chat_tenant_id(dialog)
+    llm_types = get_model_type_by_name(chat_tenant_id, dialog.llm_id)
     attachments = ""
     image_attachments = []
     image_files = []
@@ -300,11 +345,11 @@ async def async_chat_solo(dialog, messages, stream=True, session_id=None):
         attachments = "\n\n".join(text_attachments)
 
     if dialog.llm_id:
-        model_config = get_model_config_from_provider_instance(dialog.tenant_id, LLMType.CHAT, dialog.llm_id)
+        model_config = get_model_config_from_provider_instance(chat_tenant_id, LLMType.CHAT, dialog.llm_id)
     else:
-        model_config = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.CHAT)
+        model_config = get_tenant_default_model_by_type(chat_tenant_id, LLMType.CHAT)
 
-    chat_mdl = LLMBundle(dialog.tenant_id, model_config, langfuse_session_id=session_id)
+    chat_mdl = LLMBundle(chat_tenant_id, model_config, langfuse_session_id=session_id)
     factory = model_config.get("llm_factory", "") if model_config else ""
 
     prompt_config = normalize_prompt_config_for_kb_mode(
@@ -313,8 +358,7 @@ async def async_chat_solo(dialog, messages, stream=True, session_id=None):
     )
     tts_mdl = None
     if prompt_config.get("tts"):
-        default_tts_model = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.TTS)
-        tts_mdl = LLMBundle(dialog.tenant_id, default_tts_model, trace_context=chat_mdl.trace_context, langfuse_session_id=session_id)
+        tts_mdl = _optional_tts_model(dialog.tenant_id, trace_context=chat_mdl.trace_context, langfuse_session_id=session_id)
     msg = [{"role": m["role"], "content": re.sub(r"##\d+\$\$", "", m["content"])} for m in messages if m["role"] != "system"]
     if not dialog.kb_ids:
         msg = sanitize_general_chat_history(msg)
@@ -357,20 +401,21 @@ def get_models(dialog, trace_context=None, langfuse_session_id=None):
         if not embd_mdl:
             raise LookupError("Embedding model(%s) not found" % embedding_list[0])
 
+    chat_tenant_id = _runtime_chat_tenant_id(dialog)
     if dialog.llm_id:
-        chat_model_config = get_model_config_from_provider_instance(dialog.tenant_id, LLMType.CHAT, dialog.llm_id)
+        chat_model_config = get_model_config_from_provider_instance(chat_tenant_id, LLMType.CHAT, dialog.llm_id)
     else:
-        chat_model_config = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.CHAT)
+        chat_model_config = get_tenant_default_model_by_type(chat_tenant_id, LLMType.CHAT)
 
-    chat_mdl = LLMBundle(dialog.tenant_id, chat_model_config, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
+    chat_mdl = LLMBundle(chat_tenant_id, chat_model_config, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
 
     if dialog.rerank_id:
-        rerank_model_config = get_model_config_from_provider_instance(dialog.tenant_id, LLMType.RERANK, dialog.rerank_id)
-        rerank_mdl = LLMBundle(dialog.tenant_id, rerank_model_config, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
+        rerank_tenant_id = _runtime_rerank_tenant_id(dialog)
+        rerank_model_config = get_model_config_from_provider_instance(rerank_tenant_id, LLMType.RERANK, dialog.rerank_id)
+        rerank_mdl = LLMBundle(rerank_tenant_id, rerank_model_config, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
 
     if dialog.prompt_config.get("tts"):
-        default_tts_model_config = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.TTS)
-        tts_mdl = LLMBundle(dialog.tenant_id, default_tts_model_config, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
+        tts_mdl = _optional_tts_model(dialog.tenant_id, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
     return kbs, embd_mdl, rerank_mdl, chat_mdl, tts_mdl
 
 
@@ -556,14 +601,15 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         return
 
     chat_start_ts = timer()
+    chat_tenant_id = _runtime_chat_tenant_id(dialog)
     if dialog.llm_id:
-        llm_types = get_model_type_by_name(dialog.tenant_id, dialog.llm_id)
+        llm_types = get_model_type_by_name(chat_tenant_id, dialog.llm_id)
         if "image2text" in llm_types:
-            llm_model_config = get_model_config_from_provider_instance(dialog.tenant_id, LLMType.IMAGE2TEXT, dialog.llm_id)
+            llm_model_config = get_model_config_from_provider_instance(chat_tenant_id, LLMType.IMAGE2TEXT, dialog.llm_id)
         else:
-            llm_model_config = get_model_config_from_provider_instance(dialog.tenant_id, LLMType.CHAT, dialog.llm_id)
+            llm_model_config = get_model_config_from_provider_instance(chat_tenant_id, LLMType.CHAT, dialog.llm_id)
     else:
-        llm_model_config = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.CHAT)
+        llm_model_config = get_tenant_default_model_by_type(chat_tenant_id, LLMType.CHAT)
 
     factory = llm_model_config.get("llm_factory", "") if llm_model_config else ""
     max_tokens = llm_model_config.get("max_tokens", 8192)
@@ -648,12 +694,12 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             prompt_config["system"] = prompt_config["system"].replace("{%s}" % p["key"], " ")
 
     if len(questions) > 1 and prompt_config.get("refine_multiturn"):
-        questions = [await full_question(dialog.tenant_id, dialog.llm_id, messages)]
+        questions = [await full_question(chat_tenant_id, dialog.llm_id, messages)]
     else:
         questions = questions[-1:]
 
     if prompt_config.get("cross_languages"):
-        questions = [await cross_languages(dialog.tenant_id, dialog.llm_id, questions[0], prompt_config["cross_languages"])]
+        questions = [await cross_languages(chat_tenant_id, dialog.llm_id, questions[0], prompt_config["cross_languages"])]
 
     if dialog.meta_data_filter:
         attachments = await apply_meta_data_filter(
@@ -665,6 +711,10 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             kb_ids=dialog.kb_ids,
             metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(dialog.kb_ids),
         )
+    if dialog.kb_ids:
+        acl_user_id = kwargs.get("user_id") or kwargs.get("tenant_id") or getattr(dialog, "tenant_id", "")
+        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(dialog.kb_ids, acl_user_id)
+        attachments = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, attachments)
 
     if prompt_config.get("keyword", False):
         questions[-1] = questions[-1] + "," + await keyword_extraction(chat_mdl, questions[-1])
@@ -717,7 +767,8 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
 
         else:
             if embd_mdl:
-                kbinfos = await retriever.retrieval(
+                kbinfos = await _retrieve_with_optional_rerank(
+                    retriever,
                     " ".join(questions),
                     embd_mdl,
                     tenant_ids,
@@ -743,8 +794,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                 kbinfos["chunks"].extend(tav_res["chunks"])
                 kbinfos["doc_aggs"].extend(tav_res["doc_aggs"])
             if prompt_config.get("use_kg"):
-                default_chat_model = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.CHAT)
-                ck = await settings.kg_retriever.retrieval(" ".join(questions), tenant_ids, dialog.kb_ids, embd_mdl, LLMBundle(dialog.tenant_id, default_chat_model, trace_context=trace_context, langfuse_session_id=session_id))
+                ck = await settings.kg_retriever.retrieval(" ".join(questions), tenant_ids, dialog.kb_ids, embd_mdl, chat_mdl)
                 if ck["content_with_weight"]:
                     kbinfos["chunks"].insert(0, ck)
 

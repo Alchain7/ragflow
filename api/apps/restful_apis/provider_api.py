@@ -17,14 +17,22 @@ import logging
 
 from quart import request
 
-from api.apps import login_required
+from api.apps import current_user, login_required
 from api.utils.api_utils import (
     add_tenant_id_to_kwargs,
     get_error_argument_result,
     get_error_data_result,
+    get_error_permission_result,
     get_result,
 )
-from api.apps.services import provider_api_service
+from api.apps.services import model_config_service, provider_api_service
+
+
+def _ensure_can_manage_personal_models():
+    role = model_config_service.get_user_model_config_role(current_user)
+    if role not in (model_config_service.ROLE_ADMIN, model_config_service.ROLE_EDITOR):
+        return get_error_permission_result(message="common users cannot personalize model config")
+    return None
 
 
 @manager.route("/providers", methods=["GET"])  # noqa: F821
@@ -103,6 +111,10 @@ async def add_provider(tenant_id: str = None):
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "provider_name" not in data:
         return get_error_argument_result(message="provider_name is required")
@@ -186,6 +198,10 @@ def delete_provider(tenant_id: str = None, provider_name: str = None):
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     try:
         success, msg = provider_api_service.delete_provider(tenant_id, provider_name)
         if success:
@@ -335,6 +351,10 @@ async def create_provider_instance(tenant_id: str = None, provider_name: str = N
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "instance_name" not in data or "api_key" not in data:
         return get_error_argument_result(message="instance_name and api_key are required")
@@ -404,6 +424,10 @@ async def verify_provider_api_key(provider_name: str = None):
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "api_key" not in data:
         return get_error_argument_result(message="api_key is required")
@@ -554,6 +578,10 @@ async def drop_provider_instances(tenant_id: str = None, provider_name: str = No
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "instances" not in data:
         return get_error_argument_result(message="instances is required")
@@ -683,6 +711,10 @@ async def add_model_to_instance(tenant_id: str, provider_name: str, instance_nam
       200:
         description: Model added successfully.
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "model_name" not in data or "model_type" not in data:
         return get_error_argument_result(message="model_name and model_type are required")
@@ -756,6 +788,10 @@ async def enable_or_disable_model(tenant_id: str = None, provider_name: str = No
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "status" not in data:
         return get_error_argument_result(message="status is required")
@@ -831,6 +867,10 @@ async def chat_to_model(tenant_id: str = None, provider_name: str = None, instan
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     data = await request.get_json()
     if not data or "message" not in data:
         return get_error_argument_result(message="message is required")

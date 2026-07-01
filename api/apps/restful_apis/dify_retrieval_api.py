@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 from api.db.services.document_service import DocumentService
 from api.db.services.doc_metadata_service import DocMetadataService
+from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.llm_service import LLMBundle
 from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type, get_model_config_from_provider_instance
@@ -268,6 +269,8 @@ async def retrieval(tenant_id):
             doc_ids.extend(meta_filter(metas, convert_conditions(metadata_condition), metadata_condition.get("logic", "and")))
         if not doc_ids and metadata_condition:
             doc_ids = ["-999"]
+        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(kb_id, tenant_id)
+        doc_ids = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, doc_ids)
         ranks = await settings.retriever.retrieval(
             question,
             embd_mdl,

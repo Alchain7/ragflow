@@ -57,13 +57,21 @@ class KnowledgebaseService(CommonService):
         Visibility rules:
         - Team KBs (`permission == TenantPermission.TEAM`) owned by any tenant in `joined_tenant_ids`
         - KBs owned by the current user (`tenant_id == user_id`)
+        - KBs granted through knowledgebase_acl for the user's RuoYi user/role/dept subject
         Always constrained to `StatusEnum.VALID`.
         """
+        from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+
+        joined_tenant_ids = joined_tenant_ids or []
+        visible_filter = (
+            (cls.model.tenant_id.in_(joined_tenant_ids) & (cls.model.permission == TenantPermission.TEAM.value))
+            | (cls.model.tenant_id == user_id)
+        )
+        acl_query = KnowledgebaseAclService.accessible_kb_id_query(user_id)
+        if acl_query is not None:
+            visible_filter = visible_filter | (cls.model.id.in_(acl_query))
         return (
-            (
-                (cls.model.tenant_id.in_(joined_tenant_ids) & (cls.model.permission == TenantPermission.TEAM.value))
-                | (cls.model.tenant_id == user_id)
-            )
+            visible_filter
             & (cls.model.status == StatusEnum.VALID.value)
         )
 
@@ -100,6 +108,15 @@ class KnowledgebaseService(CommonService):
         if not docs:
             return False
         return True
+
+    @classmethod
+    @DB.connection_context()
+    def is_owner(cls, kb_id, user_id):
+        return cls.model.select(cls.model.id).where(
+            (cls.model.id == kb_id),
+            (cls.model.tenant_id == user_id),
+            (cls.model.status == StatusEnum.VALID.value),
+        ).count() > 0
 
     @classmethod
     @DB.connection_context()
@@ -155,7 +172,9 @@ class KnowledgebaseService(CommonService):
     def get_by_tenant_ids(cls, joined_tenant_ids, user_id,
                           page_number, items_per_page,
                           orderby, desc, keywords,
-                          parser_id=None
+                          parser_id=None,
+                          category=None,
+                          department_id=None
                           ):
         # Get knowledge bases by tenant IDs with pagination and filtering
         # Args:
@@ -175,6 +194,9 @@ class KnowledgebaseService(CommonService):
             cls.model.name,
             cls.model.language,
             cls.model.description,
+            cls.model.category,
+            cls.model.department_id,
+            cls.model.department_name,
             cls.model.tenant_id,
             cls.model.permission,
             cls.model.doc_num,
@@ -197,6 +219,10 @@ class KnowledgebaseService(CommonService):
             )
         if parser_id:
             kbs = kbs.where(cls.model.parser_id == parser_id)
+        if category:
+            kbs = kbs.where(cls.model.category == category)
+        if department_id:
+            kbs = kbs.where(cls.model.department_id == department_id)
         if desc:
             kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
         else:
@@ -218,6 +244,9 @@ class KnowledgebaseService(CommonService):
             cls.model.avatar,
             cls.model.language,
             cls.model.permission,
+            cls.model.category,
+            cls.model.department_id,
+            cls.model.department_name,
             cls.model.doc_num,
             cls.model.token_num,
             cls.model.chunk_num,
@@ -271,6 +300,9 @@ class KnowledgebaseService(CommonService):
             cls.model.name,
             cls.model.language,
             cls.model.description,
+            cls.model.category,
+            cls.model.department_id,
+            cls.model.department_name,
             cls.model.permission,
             cls.model.doc_num,
             cls.model.token_num,
@@ -442,7 +474,9 @@ class KnowledgebaseService(CommonService):
     @classmethod
     @DB.connection_context()
     def get_list(cls, joined_tenant_ids, user_id,
-                 page_number, items_per_page, orderby, desc, id, name, keywords, parser_id=None):
+                 page_number, items_per_page, orderby, desc, id, name, keywords, parser_id=None, category=None,
+                 department_id=None, acl_target_type=None, acl_target_id=None,
+                 owner_ids=None, source_scope=None, shared_by_ids=None):
         # Get list of knowledge bases with filtering and pagination
         # Args:
         #     joined_tenant_ids: List of tenant IDs
@@ -467,8 +501,31 @@ class KnowledgebaseService(CommonService):
             kbs = kbs.where(fn.LOWER(cls.model.name).contains(keywords.lower()))
         if parser_id:
             kbs = kbs.where(cls.model.parser_id == parser_id)
+        if category:
+            kbs = kbs.where(cls.model.category == category)
+        if department_id:
+            kbs = kbs.where(cls.model.department_id == department_id)
+        if owner_ids:
+            kbs = kbs.where(cls.model.tenant_id.in_(owner_ids))
+
+        from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+
+        acl_target_type, acl_target_id = KnowledgebaseAclService.normalize_target_scope(acl_target_type, acl_target_id)
+        if acl_target_type and acl_target_id:
+            kbs = kbs.where(cls.model.id.in_(KnowledgebaseAclService.target_kb_id_query(acl_target_type, acl_target_id)))
+        if shared_by_ids:
+            kbs = kbs.where(cls.model.tenant_id.in_(shared_by_ids))
 
         kbs = kbs.where(cls._visibility_and_status_filter(joined_tenant_ids, user_id))
+        if source_scope == "self":
+            kbs = kbs.where(cls.model.tenant_id == user_id)
+        elif source_scope == "shared":
+            kbs = kbs.where(cls.model.tenant_id != user_id)
+        elif source_scope == "shared_out":
+            kbs = kbs.where(
+                (cls.model.tenant_id == user_id)
+                & cls.model.id.in_(KnowledgebaseAclService.shared_out_kb_id_query(user_id))
+            )
 
         if desc:
             kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
@@ -500,10 +557,17 @@ class KnowledgebaseService(CommonService):
             return True
 
         if kb.permission != TenantPermission.TEAM.value:
-            return False
+            from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+
+            return KnowledgebaseAclService.has_view_access(kb_id, user_id)
 
         joined_tenants = TenantService.get_joined_tenants_by_user_id(user_id)
-        return any(tenant["tenant_id"] == kb.tenant_id for tenant in joined_tenants)
+        if any(tenant["tenant_id"] == kb.tenant_id for tenant in joined_tenants):
+            return True
+
+        from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+
+        return KnowledgebaseAclService.has_view_access(kb_id, user_id)
 
     @classmethod
     @DB.connection_context()

@@ -63,6 +63,8 @@ redis:
 nats:
   host: ${NATS_HOST:-0.0.0.0}
   port: ${NATS_PORT:-4222}
+user_provisioning:
+  token: '${USER_PROVISIONING_TOKEN:-token_register_202606}'
 user_default_llm:
   default_models:
     embedding_model:
@@ -151,6 +153,15 @@ user_default_llm:
 #     client_secret: "your_client_secret"
 #     redirect_uri: "https://your-app.com/v1/user/oauth/callback/github"
 # authentication:
+#  # ragflow keeps the original local login. ruoyi delegates login/token
+#  # validation to RuoYi Gateway and keeps a local shadow user for RAGFlow data.
+#  provider: ${AUTH_PROVIDER:-ragflow}
+#  ruoyi:
+#    base_url: '${RUOYI_GATEWAY_BASE_URL:-http://ruoyi-gateway:8080}'
+#    login_path: '${RUOYI_AUTH_LOGIN_PATH:-/auth/login}'
+#    userinfo_path: '${RUOYI_AUTH_USERINFO_PATH:-/system/user/getInfo}'
+#    logout_path: '${RUOYI_AUTH_LOGOUT_PATH:-/auth/logout}'
+#    timeout: ${RUOYI_AUTH_TIMEOUT:-5}
 #  client:
 #    switch: false
 #    http_app_key:

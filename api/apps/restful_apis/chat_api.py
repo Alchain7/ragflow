@@ -26,7 +26,9 @@ from types import SimpleNamespace
 from quart import Response, request
 
 from api.apps import current_user, login_required
+from api.apps.services import chat_config_service, model_config_service
 from api.apps.restful_apis._generation_params import merge_generation_config, pop_generation_config
+from api.db.services import duplicate_name
 from api.db.joint_services.tenant_model_service import (
     get_tenant_default_model_by_type, get_model_config_from_provider_instance, get_api_key, split_model_name
 )
@@ -87,17 +89,16 @@ def _sanitize_json_floats(obj):
 
 _DEFAULT_PROMPT_CONFIG = {
     "system": (
-        'You are an intelligent assistant. Please summarize the content of the dataset to answer the question. '
-        'Please list the data in the dataset and answer in detail. When all dataset content is irrelevant to the '
-        'question, your answer must include the sentence "The answer you are looking for is not found in the dataset!" '
-        "Answers need to consider chat history.\n"
-        "      Here is the knowledge base:\n"
+        "你是一个智能助手。请总结知识库内容来回答问题，并尽可能列举知识库中的依据后详细回答。"
+        "当所有知识库内容都与问题无关时，你的回答必须包含句子“知识库中未找到您要的答案！”。"
+        "回答需要考虑聊天历史。\n"
+        "      以下是知识库：\n"
         "      {knowledge}\n"
-        "      The above is the knowledge base."
+        "      以上是知识库。"
     ),
-    "prologue": "Hi! I'm your assistant. What can I do for you?",
+    "prologue": "你好！我是你的助手，有什么可以帮你的吗？",
     "parameters": [{"key": "knowledge", "optional": False}],
-    "empty_response": "Sorry! No relevant content was found in the knowledge base!",
+    "empty_response": "抱歉！知识库中未找到相关内容！",
     "quote": True,
     "tts": False,
     "refine_multiturn": True,
@@ -118,6 +119,7 @@ _PERSISTED_FIELDS = set(DialogService.model._meta.fields)
 
 def _build_chat_response(chat):
     data = chat.to_dict() if hasattr(chat, "to_dict") else dict(chat)
+    data = chat_config_service.apply_effective_config_to_chat_dict(current_user, data)
     kb_ids, kb_names = _resolve_kb_names(data.get("kb_ids", []))
     data["dataset_ids"] = kb_ids
     data.pop("kb_ids", None)
@@ -153,6 +155,34 @@ def _validate_name(name, *, required=True):
     if len(name.encode("utf-8")) > 255:
         return None, f"Chat name length is {len(name.encode('utf-8'))} which is larger than 255."
     return name, None
+
+
+def _chat_config_error_response(message):
+    if "permission" in str(message).lower():
+        return get_json_result(code=RetCode.PERMISSION_ERROR, message=message)
+    return get_data_error_result(message=message)
+
+
+async def _get_owned_personal_chat_config(chat_id):
+    if not chat_id:
+        return {}, None
+    if not await _ensure_owned_chat(chat_id):
+        return None, get_json_result(
+            data=False,
+            message="No authorization.",
+            code=RetCode.AUTHENTICATION_ERROR,
+        )
+    ok, chat = await thread_pool_exec(DialogService.get_by_id, chat_id)
+    if not ok:
+        return None, get_data_error_result(message="Chat not found!")
+    return chat_config_service.extract_chat_config(chat), None
+
+
+async def _filter_chat_update_payload(req, current_config=None):
+    success, result = chat_config_service.filter_chat_update_payload(current_user, req, current_config=current_config)
+    if not success:
+        return None, _chat_config_error_response(result)
+    return result, None
 
 
 def _build_session_response(conv: dict) -> dict:
@@ -269,17 +299,27 @@ def _normalize_completion_messages(req):
     return (messages, msg), None
 
 
-async def _validate_llm_id(llm_id, tenant_id, llm_setting=None):
+def _model_type_from_llm_setting(llm_setting=None):
+    conf_model_type = (llm_setting or {}).get("model_type")
+    if isinstance(conf_model_type, str):
+        return conf_model_type if conf_model_type in {"chat", "image2text"} else "chat"
+    elif isinstance(conf_model_type, list):
+        return "image2text" if "image2text" in conf_model_type else "chat"
+    return "chat"
+
+
+async def _validate_llm_id(llm_id, tenant_id, llm_setting=None, user=None):
     if not llm_id:
         return None
 
-    conf_model_type = (llm_setting or {}).get("model_type")
-    if isinstance(conf_model_type, str):
-        model_type = conf_model_type if conf_model_type in {"chat", "image2text"} else "chat"
-    elif isinstance(conf_model_type, list):
-        model_type = "image2text" if "image2text" in conf_model_type else "chat"
-    else:
-        model_type = "chat"
+    model_type = _model_type_from_llm_setting(llm_setting)
+    if user is not None:
+        success, result = model_config_service.resolve_model_for_request(user, model_type, llm_id)
+        if success:
+            return None
+        logging.error(f"Fail to resolve model config for {llm_id}: {result}")
+        return f"`llm_id` {llm_id} doesn't exist"
+
     try:
         await thread_pool_exec(
             get_model_config_from_provider_instance,
@@ -293,13 +333,29 @@ async def _validate_llm_id(llm_id, tenant_id, llm_setting=None):
 
     return None
 
-async def _validate_rerank_id(rerank_id, tenant_id):
+
+def _apply_resolved_chat_model(dialog, model_id, resolved_model, generation_config):
+    dialog.llm_id = resolved_model.get("model_id") or model_id
+    runtime_tenant_id = resolved_model.get("tenant_id")
+    if runtime_tenant_id:
+        runtime_field = getattr(chat_config_service, "RUNTIME_LLM_TENANT_FIELD", "_runtime_llm_tenant_id")
+        setattr(dialog, runtime_field, runtime_tenant_id)
+    merge_generation_config(dialog, generation_config)
+
+async def _validate_rerank_id(rerank_id, tenant_id, user=None):
     if not rerank_id:
         return None
     parts = rerank_id.split('@')
     llm_name = parts[0]
     if llm_name in _DEFAULT_RERANK_MODELS:
         return None
+    if user is not None:
+        success, result = model_config_service.resolve_model_for_request(user, "rerank", rerank_id)
+        if success:
+            return None
+        logging.error(f"Fail to resolve rerank config for {rerank_id}: {result}")
+        return f"`rerank_id` {rerank_id} doesn't exist"
+
     try:
         await thread_pool_exec(
             get_model_config_from_provider_instance,
@@ -359,11 +415,76 @@ def _apply_prompt_defaults(req):
         prompt_config["parameters"] = [{"key": "knowledge", "optional": False}]
 
 
+@manager.route("/chats/config", methods=["GET"])  # noqa: F821
+@login_required
+async def get_chat_config():
+    scope = request.args.get("scope", chat_config_service.SCOPE_EFFECTIVE)
+    chat_id = request.args.get("chat_id", "")
+    try:
+        personal_config, error = await _get_owned_personal_chat_config(chat_id)
+        if error:
+            return error
+
+        success, result = chat_config_service.build_chat_config_for_scope(
+            current_user,
+            scope,
+            personal_config,
+        )
+        if not success:
+            return _chat_config_error_response(result)
+        return get_json_result(data=result)
+    except Exception as ex:
+        return server_error_response(ex)
+
+
+@manager.route("/chats/config", methods=["PUT"])  # noqa: F821
+@login_required
+async def set_chat_config():
+    try:
+        req = await get_request_json()
+        payload = req.get("config", req)
+        scope = request.args.get("scope") or req.get("scope") or chat_config_service.SCOPE_PLATFORM
+
+        if scope == chat_config_service.SCOPE_PLATFORM:
+            role = chat_config_service.get_user_chat_config_role(current_user)
+            if not chat_config_service.can_write_scope(role, chat_config_service.SCOPE_PLATFORM):
+                return get_json_result(code=RetCode.PERMISSION_ERROR, message="Permission denied")
+            success, result = chat_config_service.save_platform_config(payload)
+            if not success:
+                return get_data_error_result(message=result)
+            return get_json_result(data=chat_config_service.build_platform_chat_config(current_user))
+
+        if scope != chat_config_service.SCOPE_PERSONAL:
+            return get_data_error_result(message=f"scope '{scope}' is invalid for writes")
+
+        chat_id = request.args.get("chat_id") or req.get("chat_id") or payload.get("chat_id")
+        if not chat_id:
+            return get_data_error_result(message="`chat_id` is required for personal chat config.")
+        if not await _ensure_owned_chat(chat_id):
+            return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+
+        update_payload = dict(payload)
+        update_payload[chat_config_service.CHAT_CONFIG_SOURCE_FIELD] = chat_config_service.SCOPE_PERSONAL
+        filtered, error = await _filter_chat_update_payload(update_payload)
+        if error:
+            return error
+        filtered = {field: value for field, value in filtered.items() if field in _PERSISTED_FIELDS}
+        if not DialogService.update_by_id(chat_id, filtered):
+            return get_data_error_result(message="Failed to update chat config.")
+        ok, chat = DialogService.get_by_id(chat_id)
+        if not ok:
+            return get_data_error_result(message="Failed to retrieve updated chat.")
+        return get_json_result(data=chat_config_service.build_personal_chat_config(current_user, chat_config_service.extract_chat_config(chat)))
+    except Exception as ex:
+        return server_error_response(ex)
+
+
 @manager.route("/chats", methods=["POST"])  # noqa: F821
 @login_required
 async def create():
     try:
         req = await get_request_json()
+        requested_chat_config_source = req.get(chat_config_service.CHAT_CONFIG_SOURCE_FIELD)
         ok, tenant = TenantService.get_by_id(current_user.id)
         if not ok:
             return get_data_error_result(message="Tenant not found!")
@@ -378,20 +499,29 @@ async def create():
             return get_data_error_result(message=err)
         req["name"] = name
 
-        if "dataset_ids" in req:
-            kb_ids = await _validate_dataset_ids(req.get("dataset_ids"), current_user.id)
+        success, req = chat_config_service.apply_platform_defaults_to_create_payload(
+            current_user,
+            req,
+            allow_personal=True,
+        )
+        if not success:
+            return _chat_config_error_response(req)
+
+        if "dataset_ids" in req or "kb_ids" in req:
+            requested_dataset_ids = req.get("dataset_ids", req.get("kb_ids"))
+            kb_ids = await _validate_dataset_ids(requested_dataset_ids, current_user.id)
             if isinstance(kb_ids, str):
                 return get_data_error_result(message=kb_ids)
             req["kb_ids"] = kb_ids
             req.pop("dataset_ids", None)
 
         if "llm_id" in req:
-            err = await _validate_llm_id(req.get("llm_id"), current_user.id, req.get("llm_setting"))
+            err = await _validate_llm_id(req.get("llm_id"), current_user.id, req.get("llm_setting"), current_user)
             if err:
                 return get_data_error_result(message=err)
 
         if "rerank_id" in req:
-            err = await _validate_rerank_id(req.get("rerank_id"), current_user.id)
+            err = await _validate_rerank_id(req.get("rerank_id"), current_user.id, current_user)
             if err:
                 return get_data_error_result(message=err)
 
@@ -404,7 +534,7 @@ async def create():
 
         req.setdefault("kb_ids", [])
         req.setdefault("llm_id", tenant.llm_id)
-        if req["llm_id"] is None:
+        if not req["llm_id"]:
             req["llm_id"] = tenant.llm_id
         req.setdefault("llm_setting", {})
         req.setdefault("description", "A helpful Assistant")
@@ -428,7 +558,14 @@ async def create():
         for field in _READONLY_FIELDS:
             req.pop(field, None)
 
-        if DialogService.query(
+        if requested_chat_config_source == chat_config_service.SCOPE_PLATFORM:
+            req["name"] = duplicate_name(
+                DialogService.query,
+                name=req["name"],
+                tenant_id=current_user.id,
+                status=StatusEnum.VALID.value,
+            )
+        elif DialogService.query(
             name=req["name"],
             tenant_id=current_user.id,
             status=StatusEnum.VALID.value,
@@ -550,12 +687,12 @@ async def update_chat(chat_id):
             req.pop("dataset_ids", None)
 
         if "llm_id" in req:
-            err = await _validate_llm_id(req.get("llm_id"), current_user.id, req.get("llm_setting"))
+            err = await _validate_llm_id(req.get("llm_id"), current_user.id, req.get("llm_setting"), current_user)
             if err:
                 return get_data_error_result(message=err)
 
         if "rerank_id" in req:
-            err = await _validate_rerank_id(req.get("rerank_id"), current_user.id)
+            err = await _validate_rerank_id(req.get("rerank_id"), current_user.id, current_user)
             if err:
                 return get_data_error_result(message=err)
 
@@ -574,6 +711,9 @@ async def update_chat(chat_id):
                 bool(kb_ids),
                 rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
             )
+        req, error = await _filter_chat_update_payload(req, current_chat)
+        if error:
+            return error
         req = {field: value for field, value in req.items() if field in _PERSISTED_FIELDS}
         for field in _READONLY_FIELDS:
             req.pop(field, None)
@@ -634,12 +774,12 @@ async def patch_chat(chat_id):
             req.pop("dataset_ids", None)
 
         if "llm_id" in req:
-            err = await _validate_llm_id(req.get("llm_id"), current_user.id, req.get("llm_setting"))
+            err = await _validate_llm_id(req.get("llm_id"), current_user.id, req.get("llm_setting"), current_user)
             if err:
                 return get_data_error_result(message=err)
 
         if "rerank_id" in req:
-            err = await _validate_rerank_id(req.get("rerank_id"), current_user.id)
+            err = await _validate_rerank_id(req.get("rerank_id"), current_user.id, current_user)
             if err:
                 return get_data_error_result(message=err)
 
@@ -667,6 +807,9 @@ async def patch_chat(chat_id):
                 rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
             )
 
+        req, error = await _filter_chat_update_payload(req, current_chat)
+        if error:
+            return error
         req = {field: value for field, value in req.items() if field in _PERSISTED_FIELDS}
         for field in _READONLY_FIELDS:
             req.pop(field, None)
@@ -1191,6 +1334,7 @@ async def session_completion(chat_id_in_arg=""):
             e, dia = await thread_pool_exec(DialogService.get_by_id, chat_id)
             if not e:
                 return get_data_error_result(message="Chat not found!")
+            dia = chat_config_service.apply_effective_config_to_dialog(current_user, dia)
             if session_id:
                 e, conv = await thread_pool_exec(ConversationService.get_by_id, session_id)
                 if not e:
@@ -1217,9 +1361,11 @@ async def session_completion(chat_id_in_arg=""):
                     msg.append(m)
         else:
             dia = _build_default_completion_dialog()
+            dia = chat_config_service.apply_effective_config_to_dialog(current_user, dia)
 
         req.pop("messages", None)
         req.pop("question", None)
+        req["user_id"] = current_user.id
 
         if conv is not None:
             if not conv.reference:
@@ -1228,16 +1374,19 @@ async def session_completion(chat_id_in_arg=""):
             conv.reference.append({"chunks": [], "doc_aggs": []})
 
         if chat_model_id:
-            if not await thread_pool_exec(get_api_key, tenant_id=dia.tenant_id, model_name=chat_model_id):
+            model_type = _model_type_from_llm_setting(chat_model_config)
+            success, resolved_model = model_config_service.resolve_model_for_request(current_user, model_type, chat_model_id)
+            if not success:
                 return get_data_error_result(message=f"Cannot use specified model {chat_model_id}.")
-            dia.llm_id = chat_model_id
-            dia.llm_setting = chat_model_config
+            _apply_resolved_chat_model(dia, chat_model_id, resolved_model, chat_model_config)
         elif not dia.llm_id:
             logging.info("empty chat_model_id in req, use default chat model.")
             _, tenant_info = TenantService.get_by_id(dia.tenant_id)
             if not tenant_info or not tenant_info.llm_id:
                 raise LookupError("No default chat model for tenant.")
             dia.llm_id = tenant_info.llm_id
+            merge_generation_config(dia, chat_model_config)
+        else:
             merge_generation_config(dia, chat_model_config)
 
         stream_mode = req.pop("stream", True)

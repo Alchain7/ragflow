@@ -26,11 +26,13 @@ from quart import make_response, redirect, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from api.apps.auth import get_auth_client
+from api.apps.services.ruoyi_auth_service import RuoyiAuthError, get_ruoyi_auth_client, is_ruoyi_auth_enabled
+from api.apps.services.ruoyi_user_sync_service import RuoyiIdentityConflictError, sync_ruoyi_user_info
 from api.db import FileType, UserTenantRole
 from api.db.services.file_service import FileService
 from api.db.services.user_service import TenantService, UserService, UserTenantService
 from common.time_utils import current_timestamp, datetime_format, get_format_time
-from common.misc_utils import download_img, get_uuid
+from common.misc_utils import download_img, get_uuid, thread_pool_exec
 from common.constants import RetCode
 from common.user_identity import build_internal_email, pick_user_identity
 from common.connection_utils import construct_response
@@ -114,6 +116,62 @@ def _validate_identity_payload(identity, password):
     return None
 
 
+def _get_authorization_token():
+    authorization = request.headers.get("Authorization", "")
+    if authorization[:7].lower() == "bearer ":
+        return authorization.split(maxsplit=1)[1].strip()
+    return authorization.strip()
+
+
+def _ruoyi_login_sync(id_card, password):
+    client = get_ruoyi_auth_client()
+    token_info = client.login(id_card, password)
+    ruoyi_token = token_info["access_token"]
+    user_payload = client.get_current_user(ruoyi_token)
+    user = sync_ruoyi_user_info(user_payload)
+    return user, token_info, user_payload
+
+
+async def _login_with_ruoyi(json_body, identity):
+    id_card = identity["id_card"]
+    if not id_card:
+        return get_json_result(data=False, code=RetCode.AUTHENTICATION_ERROR, message="idCard is required!")
+
+    password = json_body.get("password")
+    try:
+        password = decrypt(password)
+    except BaseException:
+        logging.warning("RuoYi login failed: password decryption error")
+        return get_json_result(data=False, code=RetCode.SERVER_ERROR, message="Fail to crypt password")
+
+    try:
+        user, token_info, _ = await thread_pool_exec(_ruoyi_login_sync, id_card, password)
+    except RuoyiIdentityConflictError as e:
+        logging.error("RuoYi login identity conflict: %s", e)
+        return get_json_result(data=False, code=RetCode.EXCEPTION_ERROR, message=str(e))
+    except RuoyiAuthError as e:
+        logging.warning("RuoYi login failed: %s", e)
+        return get_json_result(data=False, code=RetCode.AUTHENTICATION_ERROR, message=str(e))
+    except Exception as e:
+        logging.exception("RuoYi login failed")
+        return get_json_result(data=False, code=RetCode.EXCEPTION_ERROR, message=str(e))
+
+    user.access_token = get_uuid()
+    login_user(user)
+    user.last_login_time = get_format_time()
+    user.update_time = current_timestamp()
+    user.update_date = datetime_format(datetime.now())
+    user.save()
+
+    data = user.to_safe_dict(for_self=True)
+    data["access_token"] = token_info["access_token"]
+    if token_info.get("expires_in") is not None:
+        data["expires_in"] = token_info.get("expires_in")
+
+    logging.info("RuoYi login successful: ruoyi_user_id=%s, ragflow_user_id=%s", user.ruoyi_user_id, user.id)
+    return await construct_response(data=data, auth=f"Bearer {token_info['access_token']}", message="Welcome back!")
+
+
 @manager.route("/auth/login", methods=["POST"])  # noqa: F821
 async def login():
     """
@@ -153,6 +211,9 @@ async def login():
     identity = pick_user_identity(json_body)
     id_card = identity["id_card"]
     email = str(json_body.get("email", "") or "").strip()
+
+    if is_ruoyi_auth_enabled():
+        return await _login_with_ruoyi(json_body, identity)
 
     if not id_card and not email:
         return get_json_result(data=False, code=RetCode.AUTHENTICATION_ERROR, message="idCard is required!")
@@ -351,6 +412,18 @@ async def log_out():
     """
     user = current_user._get_current_object() if hasattr(current_user, "_get_current_object") else current_user
     user_id = user.id
+    if is_ruoyi_auth_enabled():
+        ruoyi_token = _get_authorization_token()
+        if ruoyi_token:
+            try:
+                await thread_pool_exec(get_ruoyi_auth_client().logout, ruoyi_token)
+            except RuoyiAuthError as e:
+                logging.warning("RuoYi logout failed: %s", e)
+                return get_json_result(code=RetCode.SERVER_ERROR, data=False, message=str(e))
+            except Exception as e:
+                logging.exception("RuoYi logout failed")
+                return get_json_result(code=RetCode.SERVER_ERROR, data=False, message=str(e))
+
     user.access_token = f"INVALID_{secrets.token_hex(16)}"
     saved = user.save()
     if saved == 0:

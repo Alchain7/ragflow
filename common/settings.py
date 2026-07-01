@@ -75,6 +75,8 @@ DATABASE = decrypt_database_config(name=DATABASE_TYPE)
 
 # authentication
 AUTHENTICATION_CONF = None
+AUTH_PROVIDER = os.getenv("AUTH_PROVIDER", "ragflow")
+RUOYI_AUTH = {}
 
 # client
 CLIENT_AUTHENTICATION = None
@@ -95,7 +97,17 @@ kg_retriever = None
 
 # user registration switch
 REGISTER_ENABLED = 1
-USER_PROVISIONING_TOKEN = os.getenv("USER_PROVISIONING_TOKEN", "")
+
+def _resolve_user_provisioning_token(current=""):
+    provisioning_conf = get_base_config("user_provisioning", {}) or {}
+    if isinstance(provisioning_conf, dict):
+        configured_token = provisioning_conf.get("token", "")
+    else:
+        configured_token = str(provisioning_conf or "")
+    return os.environ.get("USER_PROVISIONING_TOKEN") or configured_token or current or ""
+
+
+USER_PROVISIONING_TOKEN = _resolve_user_provisioning_token()
 
 # SSO-only mode: hide password login form
 DISABLE_PASSWORD_LOGIN = False
@@ -231,7 +243,7 @@ def init_settings():
         pass
 
     global USER_PROVISIONING_TOKEN
-    USER_PROVISIONING_TOKEN = os.environ.get("USER_PROVISIONING_TOKEN", USER_PROVISIONING_TOKEN)
+    USER_PROVISIONING_TOKEN = _resolve_user_provisioning_token(USER_PROVISIONING_TOKEN)
 
     global DISABLE_PASSWORD_LOGIN
     try:
@@ -292,6 +304,9 @@ def init_settings():
 
     # authentication
     authentication_conf = get_base_config("authentication", {})
+    global AUTH_PROVIDER, RUOYI_AUTH
+    AUTH_PROVIDER = os.environ.get("AUTH_PROVIDER", authentication_conf.get("provider", AUTH_PROVIDER) or "ragflow").strip().lower()
+    RUOYI_AUTH = authentication_conf.get("ruoyi", {}) or {}
 
     global CLIENT_AUTHENTICATION, HTTP_APP_KEY, GITHUB_OAUTH, FEISHU_OAUTH, OAUTH_CONFIG
     # client

@@ -32,6 +32,7 @@ from api.db import KNOWLEDGEBASE_FOLDER_NAME, SKILLS_FOLDER_NAME, FileType
 from api.db.db_models import DB, Document, File, File2Document, Knowledgebase, Task
 from api.db.services import duplicate_name
 from api.db.services.common_service import CommonService
+from api.db.services.department_service import UserDepartmentService
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
 from common.misc_utils import get_uuid
@@ -455,7 +456,17 @@ class FileService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def upload_document(self, kb, file_objs, user_id, src="local", parent_path: str | None = None, parser_config_override: dict | None = None):
+    def upload_document(
+        self,
+        kb,
+        file_objs,
+        user_id,
+        src="local",
+        parent_path: str | None = None,
+        parser_config_override: dict | None = None,
+        department_fields: dict | None = None,
+    ):
+        department_fields = UserDepartmentService.required_department_fields(user_id, department_fields)
         root_folder = self.get_root_folder(user_id)
         pf_id = root_folder["id"]
         self.init_knowledgebase_docs(pf_id, user_id)
@@ -500,6 +511,7 @@ class FileService(CommonService):
                     doc.size = len(blob)
                     doc.content_hash = new_hash
                     doc = doc.to_dict()
+                    doc.update(department_fields)
                     DocumentService.update_by_id(doc["id"], doc)
                     if new_hash != old_hash:
                         files.append((doc, blob))
@@ -546,6 +558,7 @@ class FileService(CommonService):
                     "size": len(blob),
                     "thumbnail": thumbnail_location,
                     "content_hash": incoming_fp or xxhash.xxh128(blob).hexdigest(),
+                    **department_fields,
                 }
                 DocumentService.insert(doc)
 

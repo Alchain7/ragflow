@@ -17,20 +17,19 @@ import logging
 
 from quart import request
 
-from api.apps import login_required
-from api.apps.services import models_api_service
+from api.apps import current_user, login_required
+from api.apps.services import model_config_service
 from api.utils.api_utils import (
-    add_tenant_id_to_kwargs,
     get_error_argument_result,
     get_error_data_result,
+    get_error_permission_result,
     get_result,
 )
 
 
 @manager.route("/models", methods=["GET"])  # noqa: F821
 @login_required
-@add_tenant_id_to_kwargs
-def get_added_models(tenant_id: str):
+def get_added_models():
     """
     List tenant all added models.
     ---
@@ -70,10 +69,13 @@ def get_added_models(tenant_id: str):
                         type: boolean
     """
     model_type_filter = request.args.get("type")
+    scope = request.args.get("scope", model_config_service.SCOPE_EFFECTIVE)
     try:
-        success, result = models_api_service.list_tenant_added_models(tenant_id, model_type_filter)
+        success, result = model_config_service.list_models_for_scope(current_user, scope, model_type_filter)
         if success:
-            return get_result(data=result)
+            return get_result(data=result["models"])
+        elif "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
         else:
             return get_error_data_result(message=result)
     except Exception as e:
@@ -83,8 +85,7 @@ def get_added_models(tenant_id: str):
 
 @manager.route("/models/default", methods=["GET"])  # noqa: F821
 @login_required
-@add_tenant_id_to_kwargs
-def get_default_models(tenant_id: str):
+def get_default_models():
     """
     List tenant default models.
     ---
@@ -123,10 +124,13 @@ def get_default_models(tenant_id: str):
                       enable:
                         type: boolean
     """
+    scope = request.args.get("scope", model_config_service.SCOPE_EFFECTIVE)
     try:
-        success, result = models_api_service.list_tenant_default_models(tenant_id)
+        success, result = model_config_service.list_default_models_for_scope(current_user, scope)
         if success:
             return get_result(data=result)
+        elif "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
         else:
             return get_error_data_result(message=result)
     except Exception as e:
@@ -136,8 +140,7 @@ def get_default_models(tenant_id: str):
 
 @manager.route("/models/default", methods=["PATCH"])  # noqa: F821
 @login_required
-@add_tenant_id_to_kwargs
-async def set_default_models(tenant_id: str):
+async def set_default_models():
     """
     Set or clear a tenant default model.
     ---
@@ -186,16 +189,95 @@ async def set_default_models(tenant_id: str):
     model_instance = data.get("model_instance", "")
     model_name = data.get("model_name", "")
     model_type = data["model_type"]
+    role = model_config_service.get_user_model_config_role(current_user)
+    scope = request.args.get("scope") or data.get("scope") or model_config_service.default_write_scope(role)
 
     try:
-        success, msg = models_api_service.set_tenant_default_models(
-            tenant_id, model_provider, model_instance, model_name, model_type
+        success, msg = model_config_service.set_default_model_for_scope(
+            current_user, scope, model_provider, model_instance, model_name, model_type
         )
         if success:
             logging.info(f"success: {success}, msg: {msg}")
             return get_result(message=msg)
+        elif "permission" in str(msg).lower():
+            return get_error_permission_result(message=msg)
         else:
             return get_error_data_result(message=msg)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/config", methods=["GET"])  # noqa: F821
+@login_required
+def get_model_config():
+    """
+    Get platform, personal, or effective model config.
+    """
+    scope = request.args.get("scope", model_config_service.SCOPE_EFFECTIVE)
+    model_type_filter = request.args.get("type")
+    try:
+        success, result = model_config_service.get_model_config_for_scope(current_user, scope, model_type_filter)
+        if success:
+            return get_result(data=result)
+        elif "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
+        else:
+            return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/config", methods=["PUT"])  # noqa: F821
+@login_required
+async def set_platform_model_config():
+    """
+    Save platform model config. Only admin users are allowed.
+    """
+    scope = request.args.get("scope", model_config_service.SCOPE_PLATFORM)
+    if scope != model_config_service.SCOPE_PLATFORM:
+        return get_error_argument_result(message="only platform scope can be saved by this endpoint")
+
+    data = await request.get_json()
+    if data is None:
+        return get_error_argument_result(message="request body is required")
+
+    try:
+        success, result = model_config_service.save_platform_config_from_payload(current_user, data)
+        if success:
+            return get_result(data=result)
+        elif "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
+        else:
+            return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/resolve", methods=["POST"])  # noqa: F821
+@login_required
+async def resolve_model_for_request():
+    """
+    Resolve which model should be used for a runtime request.
+    """
+    data = await request.get_json()
+    if not data or "model_type" not in data:
+        return get_error_argument_result(message="model_type is required")
+
+    try:
+        success, result = model_config_service.resolve_model_for_request(
+            current_user,
+            data["model_type"],
+            data.get("model_id") or data.get("requested_model_id"),
+        )
+        if success:
+            return get_result(data=result)
+        elif "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
+        else:
+            return get_error_data_result(message=result)
     except Exception as e:
         logging.exception(e)
         return get_error_data_result(message="Internal server error")

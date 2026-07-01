@@ -506,6 +506,7 @@ class CreateDatasetReq(Base):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=DATASET_NAME_LIMIT), Field(...)]
     avatar: Annotated[str | None, Field(default=None, max_length=65535)]
     description: Annotated[str | None, Field(default=None, max_length=65535)]
+    category: Annotated[str | None, Field(default="", max_length=64)]
     embedding_model: Annotated[str | None, Field(default=None, max_length=255, serialization_alias="embd_id")]
     permission: Annotated[Literal["me", "team"], Field(default="me", min_length=1, max_length=16)]
     parse_type: Annotated[int | None, Field(default=None, ge=0, le=64)]
@@ -971,6 +972,10 @@ class ListDatasetReq(BaseListReq):
     """Request model for listing datasets."""
 
     include_parsing_status: Annotated[bool, Field(default=False)]
+    category: Annotated[str | None, Field(default=None, max_length=64)]
+    department_id: Annotated[str | None, Field(default=None, max_length=64)]
+    acl_target_type: Annotated[Literal["user", "role", "dept"] | None, Field(default=None)]
+    acl_target_id: Annotated[str | None, Field(default=None, max_length=64)]
     ext: Annotated[dict, Field(default={})]
 
 

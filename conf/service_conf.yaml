@@ -53,6 +53,8 @@ nats:
   port: 4222
 task_executor:
   message_queue_type: 'nats'
+user_provisioning:
+  token: 'token_register_202606'
 user_default_llm:
   default_models:
     embedding_model:
@@ -139,6 +141,23 @@ user_default_llm:
 #     client_secret: "your_client_secret"
 #     redirect_uri: "https://your-app.com/v1/user/oauth/callback/github"
 # authentication:
+#   # ragflow keeps the original local login. ruoyi delegates login/token
+#   # validation to RuoYi Gateway and keeps a local shadow user for RAGFlow data.
+#   provider: ragflow
+#   ruoyi:
+#     base_url: 'http://ruoyi-gateway:8080'
+#     login_path: '/auth/login'
+#     userinfo_path: '/system/user/getInfo'
+#     logout_path: '/auth/logout'
+#     timeout: 5
+authentication:
+  provider: ruoyi
+  ruoyi:
+    base_url: 'http://47.109.108.176:19999/api'
+    login_path: '/auth/login'
+    userinfo_path: '/system/user/getInfo'
+    logout_path: '/auth/logout'
+    timeout: 5
 #   client:
 #     switch: false
 #     http_app_key:

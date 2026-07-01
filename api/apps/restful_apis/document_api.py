@@ -33,11 +33,12 @@ from api.db import VALID_FILE_TYPES, FileType
 from api.db.services import duplicate_name
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.db_models import Task
+from api.db.services.department_service import MissingDepartmentError, UserDepartmentService
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
+from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
-from api.common.check_team_permission import check_kb_team_permission
 from api.db.services.task_service import TaskService, cancel_all_task_of
 from api.utils.api_utils import construct_json_result, get_data_error_result, get_error_data_result, get_result, get_json_result, \
     server_error_response, add_tenant_id_to_kwargs, get_request_json, get_error_argument_result, check_duplicate_ids
@@ -270,7 +271,7 @@ async def metadata_summary(dataset_id, tenant_id):
       200:
         description: Metadata summary retrieved successfully.
     """
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
     # Get doc_ids from query parameters (comma-separated string)
     doc_ids_param = request.args.get("doc_ids", "")
@@ -440,15 +441,20 @@ async def upload_document(dataset_id, tenant_id):
         logging.error(f"Can't find the dataset with ID {dataset_id}!")
         return get_error_data_result(message=f"Can't find the dataset with ID {dataset_id}!", code=RetCode.DATA_ERROR)
 
-    if not check_kb_team_permission(kb, tenant_id):
+    if kb.tenant_id != tenant_id:
         logging.error("No authorization.")
         return get_error_data_result(message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
 
+    try:
+        department_fields = UserDepartmentService.required_department_fields(tenant_id)
+    except MissingDepartmentError as exc:
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+
     if upload_type == "web":
-        return await _upload_web_document(dataset_id, kb, tenant_id)
+        return await _upload_web_document(dataset_id, kb, tenant_id, department_fields)
 
     if upload_type == "empty":
-        return await _upload_empty_document(dataset_id, kb, tenant_id)
+        return await _upload_empty_document(dataset_id, kb, tenant_id, department_fields)
 
     if upload_type != "local":
         return get_error_data_result(
@@ -456,10 +462,10 @@ async def upload_document(dataset_id, tenant_id):
             code=RetCode.ARGUMENT_ERROR,
         )
 
-    return await _upload_local_documents(kb, tenant_id)
+    return await _upload_local_documents(kb, tenant_id, department_fields)
 
 
-async def _upload_web_document(dataset_id, kb, tenant_id):
+async def _upload_web_document(dataset_id, kb, tenant_id, department_fields):
     form = await request.form
     name = (form.get("name") or "").strip()
     url = form.get("url")
@@ -509,6 +515,7 @@ async def _upload_web_document(dataset_id, kb, tenant_id):
             "size": len(blob),
             "thumbnail": thumbnail(filename, blob),
             "suffix": Path(filename).suffix.lstrip("."),
+            **department_fields,
         }
         if doc["type"] == FileType.VISUAL:
             doc["parser_id"] = ParserType.PICTURE.value
@@ -526,7 +533,7 @@ async def _upload_web_document(dataset_id, kb, tenant_id):
         return server_error_response(e)
 
 
-async def _upload_empty_document(dataset_id, kb, tenant_id):
+async def _upload_empty_document(dataset_id, kb, tenant_id, department_fields):
     req = await get_request_json()
     name = (req.get("name") or "").strip()
 
@@ -561,6 +568,7 @@ async def _upload_empty_document(dataset_id, kb, tenant_id):
                 "suffix": Path(name).suffix.lstrip("."),
                 "location": "",
                 "size": 0,
+                **department_fields,
             }
         )
         FileService.add_file_from_kb(doc.to_dict(), kb_folder["id"], kb.tenant_id)
@@ -569,7 +577,7 @@ async def _upload_empty_document(dataset_id, kb, tenant_id):
         return server_error_response(e)
 
 
-async def _upload_local_documents(kb, tenant_id):
+async def _upload_local_documents(kb, tenant_id, department_fields):
     form = await request.form
     files = await request.files
     if "file" not in files:
@@ -605,6 +613,7 @@ async def _upload_local_documents(kb, tenant_id):
         FileService.upload_document, kb, file_objs, tenant_id,
         parent_path=form.get("parent_path"),
         parser_config_override=parser_config_override,
+        department_fields=department_fields,
     )
     if err:
         msg = "\n".join(err)
@@ -744,7 +753,7 @@ def list_docs(dataset_id, tenant_id):
             return get_data_error_result(code=err_code, message=err_msg)
         return get_json_result(data={"total": total, "filter": payload})
 
-    err_code, err_msg, payload, total = _get_docs_with_request(request, dataset_id)
+    err_code, err_msg, payload, total = _get_docs_with_request(request, dataset_id, tenant_id)
     if err_code != RetCode.SUCCESS:
         return get_data_error_result(code=err_code, message=err_msg)
 
@@ -759,7 +768,7 @@ def list_docs(dataset_id, tenant_id):
     return get_json_result(data={"total": total, "docs": renamed_doc_list})
 
 
-def _get_docs_with_request(req, dataset_id:str):
+def _get_docs_with_request(req, dataset_id:str, tenant_id: str):
     """Get documents with request parameters from a dataset.
 
     This function extracts filtering parameters from the request and returns
@@ -835,6 +844,8 @@ def _get_docs_with_request(req, dataset_id:str):
         return RetCode.DATA_ERROR, f"Should not provide both 'id':{doc_id} and 'ids'{doc_ids}"
     if len(doc_ids) > 0:
         doc_ids_filter = doc_ids
+    allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(dataset_id, tenant_id)
+    doc_ids_filter = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, doc_ids_filter)
 
     docs, total = DocumentService.get_by_kb_id(dataset_id, page, page_size, orderby, desc, keywords, run_status_converted, types, suffix,
                                                name=doc_name, doc_ids=doc_ids_filter, return_empty_metadata=return_empty_metadata)
@@ -1076,7 +1087,7 @@ async def delete_documents(tenant_id, dataset_id):
 
     try:
         # Validate dataset exists and user has permission
-        if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+        if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
             return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
 
         # Get documents to delete
@@ -1293,7 +1304,7 @@ async def update_metadata(tenant_id, dataset_id):
         description: Metadata updated successfully.
     """
     # Verify ownership of dataset
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
 
     # Get request body
@@ -1378,7 +1389,8 @@ async def ingest(tenant_id):
 
 def _run_sync(user_id:str, req):
     for doc_id in req["doc_ids"]:
-        if not DocumentService.accessible(doc_id, user_id):
+        doc_tenant_id = DocumentService.get_tenant_id(doc_id)
+        if not doc_tenant_id or doc_tenant_id != user_id:
             return RetCode.AUTHENTICATION_ERROR, "No authorization."
 
     kb_table_num_map = {}
@@ -1466,7 +1478,7 @@ async def parse_documents(tenant_id, dataset_id):
       200:
         description: Successful operation.
     """
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
 
     req = await get_request_json()
@@ -1578,7 +1590,7 @@ async def stop_parse_documents(tenant_id, dataset_id):
       200:
         description: Successful operation.
     """
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
 
     req = await get_request_json()
@@ -2003,6 +2015,8 @@ async def download(dataset_id, document_id):
     """
     if not document_id:
         return get_error_data_result(message="Specify document_id please.")
+    if not DocumentService.accessible(document_id, current_user.id):
+        return get_error_data_result(message=f"The dataset not own the document {document_id}.")
     doc = DocumentService.query(kb_id=dataset_id, id=document_id)
     if not doc:
         return get_error_data_result(message=f"The dataset not own the document {document_id}.")
@@ -2060,6 +2074,8 @@ async def download_document(document_id):
     """
     if not document_id:
         return get_error_data_result(message="Specify document_id please.")
+    if not DocumentService.accessible(document_id, current_user.id):
+        return get_error_data_result(message=f"The dataset not own the document {document_id}.")
     doc = DocumentService.query(id=document_id)
     if not doc:
         return get_error_data_result(message=f"The dataset not own the document {document_id}.")

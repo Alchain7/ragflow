@@ -705,14 +705,19 @@ def fill_db_model_object(model_object, human_model_dict):
 
 
 class User(DataBaseModel, AuthUser):
-    SENSITIVE_FIELDS = {"password", "access_token", "email", "id_card", "name", "org_code", "jh", "phone"}
+    SENSITIVE_FIELDS = {"password", "access_token", "email", "id_card", "name", "org_code", "org_name", "jh", "phone", "ruoyi_user_id", "ruoyi_roles", "ruoyi_permissions"}
 
     id = CharField(max_length=32, primary_key=True)
     access_token = CharField(max_length=255, null=True, index=True)
     nickname = CharField(max_length=100, null=False, help_text="nicky name", index=True)
     name = CharField(max_length=100, null=True, help_text="real name", index=True)
     id_card = CharField(max_length=64, null=True, help_text="identity card number", unique=True)
+    ruoyi_user_id = CharField(max_length=64, null=True, help_text="RuoYi sys_user.user_id", unique=True)
+    ruoyi_roles = ListField(null=True, default=list, help_text="RuoYi role keys")
+    ruoyi_permissions = ListField(null=True, default=list, help_text="RuoYi permission codes")
+    ruoyi_dept_ancestors = ListField(null=True, default=list, help_text="RuoYi department ancestor IDs")
     org_code = CharField(max_length=64, null=True, help_text="organization code", index=True)
+    org_name = CharField(max_length=128, null=True, help_text="organization name", index=True)
     jh = CharField(max_length=64, null=True, help_text="police number", index=True)
     phone = CharField(max_length=32, null=True, help_text="phone number", index=True)
     password = CharField(max_length=255, null=True, help_text="password", index=True)
@@ -748,8 +753,11 @@ class User(DataBaseModel, AuthUser):
             result["idCard"] = self.id_card
             result["name"] = self.name or self.nickname
             result["orgCode"] = self.org_code
+            result["orgName"] = self.org_name
             result["jh"] = self.jh
             result["phone"] = self.phone
+            result["ruoyiUserId"] = self.ruoyi_user_id
+            result["ruoyiRoles"] = self.ruoyi_roles or []
         logging.debug("User %s serialized safely, filtered fields: %s", self.id, self.SENSITIVE_FIELDS)
         return result
 
@@ -881,6 +889,9 @@ class Knowledgebase(DataBaseModel):
     name = CharField(max_length=128, null=False, help_text="KB name", index=True)
     language = CharField(max_length=32, null=True, default="Chinese" if "zh_CN" in os.getenv("LANG", "") else "English", help_text="English|Chinese", index=True)
     description = TextField(null=True, help_text="KB description")
+    category = CharField(max_length=64, null=False, default="", help_text="KB category from RuoYi dict ragflow_kb_category", index=True)
+    department_id = CharField(max_length=64, null=True, help_text="RuoYi department ID at creation time", index=True)
+    department_name = CharField(max_length=128, null=True, help_text="RuoYi department name at creation time")
     embd_id = CharField(max_length=128, null=False, help_text="default embedding model ID", index=True)
     tenant_embd_id = IntegerField(null=True, help_text="id in tenant_llm", index=True)
     permission = CharField(max_length=16, null=False, help_text="me|team", default="me", index=True)
@@ -912,6 +923,37 @@ class Knowledgebase(DataBaseModel):
         db_table = "knowledgebase"
 
 
+class KnowledgebaseAcl(DataBaseModel):
+    id = CharField(max_length=32, primary_key=True)
+    kb_id = CharField(max_length=32, null=False, help_text="Knowledgebase ID", index=True)
+    target_type = CharField(max_length=16, null=False, help_text="user|role|dept", index=True)
+    target_id = CharField(max_length=64, null=False, help_text="RuoYi user_id, role key, or dept_id", index=True)
+    target_name = CharField(max_length=128, null=True, help_text="Display name copied from RuoYi")
+    include_children = BooleanField(null=False, default=False, help_text="For dept target only", index=True)
+    access_level = CharField(max_length=16, null=False, default="viewer", help_text="viewer", index=True)
+    created_by = CharField(max_length=32, null=False, help_text="RAGFlow owner user ID", index=True)
+
+    class Meta:
+        db_table = "knowledgebase_acl"
+        indexes = (
+            (("kb_id", "target_type", "target_id", "include_children"), True),
+        )
+
+
+class KnowledgebaseAclDocument(DataBaseModel):
+    id = CharField(max_length=32, primary_key=True)
+    acl_id = CharField(max_length=32, null=False, help_text="Knowledgebase ACL ID", index=True)
+    kb_id = CharField(max_length=32, null=False, help_text="Knowledgebase ID", index=True)
+    document_id = CharField(max_length=32, null=False, help_text="Document ID", index=True)
+    created_by = CharField(max_length=32, null=False, help_text="RAGFlow owner user ID", index=True)
+
+    class Meta:
+        db_table = "knowledgebase_acl_document"
+        indexes = (
+            (("acl_id", "document_id"), True),
+        )
+
+
 class Document(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     thumbnail = TextField(null=True, help_text="thumbnail base64 string")
@@ -922,6 +964,8 @@ class Document(DataBaseModel):
     source_type = CharField(max_length=128, null=False, default="local", help_text="where dose this document come from", index=True)
     type = CharField(max_length=32, null=False, help_text="file extension", index=True)
     created_by = CharField(max_length=32, null=False, help_text="who created it", index=True)
+    department_id = CharField(max_length=64, null=True, help_text="RuoYi department ID at upload time", index=True)
+    department_name = CharField(max_length=128, null=True, help_text="RuoYi department name at upload time")
     name = CharField(max_length=255, null=True, help_text="file name", index=True)
     location = CharField(max_length=255, null=True, help_text="where dose it store", index=True)
     size = BigIntegerField(default=0, index=True)
@@ -1030,7 +1074,7 @@ class Dialog(DataBaseModel):
     prompt_type = CharField(max_length=16, null=False, default="simple", help_text="simple|advanced", index=True)
     prompt_config = JSONField(
         null=False,
-        default={"system": "", "prologue": "Hi! I'm your assistant. What can I do for you?", "parameters": [], "empty_response": "Sorry! No relevant content was found in the knowledge base!"},
+        default={"system": "", "prologue": "你好！我是你的助手，有什么可以帮你的吗？", "parameters": [], "empty_response": "抱歉！知识库中未找到相关内容！"},
     )
     meta_data_filter = JSONField(null=True, default={})
 
@@ -1620,6 +1664,52 @@ def migrate_add_unique_id_card(migrator):
         logging.critical("Failed to add UNIQUE constraint on user.id_card: %s", ex)
 
 
+def migrate_add_unique_ruoyi_user_id(migrator):
+    """Add UNIQUE constraint to user.ruoyi_user_id (idempotent)."""
+    try:
+        if settings.DATABASE_TYPE.upper() == "POSTGRES":
+            cursor = DB.execute_sql("""
+                SELECT COUNT(*)
+                FROM pg_indexes
+                WHERE tablename = 'user'
+                  AND indexname = 'user_ruoyi_user_id'
+            """)
+            result = cursor.fetchone()
+            if result and result[0] > 0:
+                logging.info("UNIQUE index on user.ruoyi_user_id already exists, skipping migration")
+                return
+        else:
+            cursor = DB.execute_sql("""
+                SELECT index_name, non_unique
+                FROM information_schema.statistics
+                WHERE table_schema = DATABASE()
+                  AND table_name = 'user'
+                  AND column_name = 'ruoyi_user_id'
+                LIMIT 1
+            """)
+            row = cursor.fetchone()
+            if row:
+                index_name, non_unique = row
+                if non_unique == 0:
+                    logging.info("UNIQUE index on user.ruoyi_user_id already exists, skipping migration")
+                    return
+                DB.execute_sql(f"ALTER TABLE `user` DROP INDEX `{index_name}`")
+                logging.info(f"Dropped non-unique index '{index_name}' on user.ruoyi_user_id before adding unique index")
+    except Exception as ex:
+        logging.warning(f"Failed to check/prepare ruoyi_user_id index on user table: {ex}, continuing with migration")
+
+    try:
+        migrate(migrator.add_index("user", ("ruoyi_user_id",), unique=True))
+    except (OperationalError, ProgrammingError) as ex:
+        msg = str(ex)
+        if "1061" in msg or "Duplicate key name" in msg or "already exists" in msg.lower():
+            pass
+        else:
+            logging.critical("Failed to add UNIQUE constraint on user.ruoyi_user_id: %s", ex)
+    except Exception as ex:
+        logging.critical("Failed to add UNIQUE constraint on user.ruoyi_user_id: %s", ex)
+
+
 
 def update_tenant_llm_to_id_primary_key():
     """Add ID and set to primary key step by step."""
@@ -1765,7 +1855,12 @@ def migrate_db():
     migrator = DatabaseMigrator[settings.DATABASE_TYPE.upper()].value(DB)
     alter_db_add_column(migrator, "user", "name", CharField(max_length=100, null=True, help_text="real name", index=True))
     alter_db_add_column(migrator, "user", "id_card", CharField(max_length=64, null=True, help_text="identity card number", index=True))
+    alter_db_add_column(migrator, "user", "ruoyi_user_id", CharField(max_length=64, null=True, help_text="RuoYi sys_user.user_id", index=True))
+    alter_db_add_column(migrator, "user", "ruoyi_roles", ListField(null=True, default=list, help_text="RuoYi role keys"))
+    alter_db_add_column(migrator, "user", "ruoyi_permissions", ListField(null=True, default=list, help_text="RuoYi permission codes"))
+    alter_db_add_column(migrator, "user", "ruoyi_dept_ancestors", ListField(null=True, default=list, help_text="RuoYi department ancestor IDs"))
     alter_db_add_column(migrator, "user", "org_code", CharField(max_length=64, null=True, help_text="organization code", index=True))
+    alter_db_add_column(migrator, "user", "org_name", CharField(max_length=128, null=True, help_text="organization name", index=True))
     alter_db_add_column(migrator, "user", "jh", CharField(max_length=64, null=True, help_text="police number", index=True))
     alter_db_add_column(migrator, "user", "phone", CharField(max_length=32, null=True, help_text="phone number", index=True))
     alter_db_add_column(migrator, "file", "source_type", CharField(max_length=128, null=False, default="", help_text="where dose this document come from", index=True))
@@ -1781,6 +1876,9 @@ def migrate_db():
     alter_db_add_column(migrator, "tenant_llm", "max_tokens", IntegerField(default=8192, index=True))
     alter_db_add_column(migrator, "api_4_conversation", "dsl", JSONField(null=True, default={}))
     alter_db_add_column(migrator, "knowledgebase", "pagerank", IntegerField(default=0, index=False))
+    alter_db_add_column(migrator, "knowledgebase", "category", CharField(max_length=64, null=False, default="", help_text="KB category from RuoYi dict ragflow_kb_category", index=True))
+    alter_db_add_column(migrator, "knowledgebase", "department_id", CharField(max_length=64, null=True, help_text="RuoYi department ID at creation time", index=True))
+    alter_db_add_column(migrator, "knowledgebase", "department_name", CharField(max_length=128, null=True, help_text="RuoYi department name at creation time"))
     alter_db_add_column(migrator, "api_token", "beta", CharField(max_length=255, null=True, index=True))
     alter_db_add_column(migrator, "task", "digest", TextField(null=True, help_text="task digest", default=""))
     alter_db_add_column(migrator, "task", "chunk_ids", LongTextField(null=True, help_text="chunk ids", default=""))
@@ -1794,6 +1892,8 @@ def migrate_db():
     alter_db_rename_column(migrator, "task", "process_duation", "process_duration")
     alter_db_rename_column(migrator, "document", "process_duation", "process_duration")
     alter_db_add_column(migrator, "document", "suffix", CharField(max_length=32, null=False, default="", help_text="The real file extension suffix", index=True))
+    alter_db_add_column(migrator, "document", "department_id", CharField(max_length=64, null=True, help_text="RuoYi department ID at upload time", index=True))
+    alter_db_add_column(migrator, "document", "department_name", CharField(max_length=128, null=True, help_text="RuoYi department name at upload time"))
     alter_db_add_column(migrator, "api_4_conversation", "errors", TextField(null=True, help_text="errors"))
     alter_db_add_column(migrator, "dialog", "meta_data_filter", JSONField(null=True, default={}))
     alter_db_column_type(migrator, "canvas_template", "title", JSONField(null=True, default=dict, help_text="Canvas title"))
@@ -1866,3 +1966,4 @@ def migrate_db():
     # this is after re-enabling logging to allow logging changed user emails
     migrate_add_unique_email(migrator)
     migrate_add_unique_id_card(migrator)
+    migrate_add_unique_ruoyi_user_id(migrator)
