@@ -6,6 +6,15 @@ GENERAL_CHAT_SYSTEM_PROMPT = (
     "若信息不足，请说明需要补充的信息。"
 )
 
+KNOWLEDGE_CHAT_SYSTEM_PROMPT = (
+    "你是一个智能助手。请总结知识库内容来回答问题，并尽可能列举知识库中的依据后详细回答。"
+    "当所有知识库内容都与问题无关时，你的回答必须包含句子“知识库中未找到您要的答案！”。"
+    "回答需要考虑聊天历史。\n"
+    "      以下是知识库：\n"
+    "      {knowledge}\n"
+    "      以上是知识库。"
+)
+
 KNOWLEDGE_PARAMETER_KEY = "knowledge"
 KNOWLEDGE_PARAMETER = {"key": KNOWLEDGE_PARAMETER_KEY, "optional": False}
 KNOWLEDGE_EMPTY_ANSWER_MARKERS = (
@@ -63,8 +72,8 @@ def normalize_prompt_config_for_kb_mode(
             next_config["system"] = GENERAL_CHAT_SYSTEM_PROMPT
         return next_config
 
-    if rag_system_prompt and "{knowledge}" not in next_config.get("system", ""):
-        next_config["system"] = rag_system_prompt
+    if "{knowledge}" not in next_config.get("system", ""):
+        next_config["system"] = rag_system_prompt or KNOWLEDGE_CHAT_SYSTEM_PROMPT
     next_config["parameters"] = _ensure_knowledge_parameter(next_config.get("parameters", []))
     return next_config
 

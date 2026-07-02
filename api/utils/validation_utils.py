@@ -976,7 +976,10 @@ class ListDatasetReq(BaseListReq):
     department_id: Annotated[str | None, Field(default=None, max_length=64)]
     acl_target_type: Annotated[Literal["user", "role", "dept"] | None, Field(default=None)]
     acl_target_id: Annotated[str | None, Field(default=None, max_length=64)]
-    ext: Annotated[dict, Field(default={})]
+    source_scope: Annotated[Literal["self", "shared", "shared_out"] | None, Field(default=None)]
+    owner_ids: Annotated[str | list[str] | None, Field(default=None)]
+    shared_by_ids: Annotated[str | list[str] | None, Field(default=None)]
+    ext: Annotated[dict, Field(default_factory=dict)]
 
 
 # ---- File Management Request Models ----

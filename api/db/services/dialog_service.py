@@ -600,6 +600,11 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             yield ans
         return
 
+    prompt_config = normalize_prompt_config_for_kb_mode(
+        dialog.prompt_config,
+        has_knowledge=bool(dialog.kb_ids) or use_web_search,
+    )
+
     chat_start_ts = timer()
     chat_tenant_id = _runtime_chat_tenant_id(dialog)
     if dialog.llm_id:
@@ -655,7 +660,6 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             text_attachments, image_files = split_file_attachments(messages[-1]["files"], raw=True)
         attachments_ = "\n\n".join(text_attachments)
 
-    prompt_config = dialog.prompt_config
     include_reference_metadata, metadata_fields = _resolve_reference_metadata(prompt_config, request_payload=kwargs)
     field_map = KnowledgebaseService.get_field_map(dialog.kb_ids)
     logging.debug(f"field_map retrieved: {field_map}")
