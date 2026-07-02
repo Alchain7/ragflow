@@ -27,7 +27,7 @@ from api.db.db_models import Task
 from api.db.services.task_service import TaskService
 from api.db.services.memory_service import MemoryService
 from api.db.services.llm_service import LLMBundle
-from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance
+from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance, get_model_config_from_provider_instance_with_fallback
 from api.utils.memory_utils import get_memory_type_human
 from memory.services.messages import MessageService
 from memory.services.query import MsgTextQuery, get_vector
@@ -171,8 +171,8 @@ async def extract_by_llm(tenant_id: str, tenant_llm_id: int, extract_conf: dict,
 
 
 async def embed_and_save(memory, message_list: list[dict], task_id: str=None):
-    embd_model_config = get_model_config_from_provider_instance(memory.tenant_id, LLMType.EMBEDDING, memory.embd_id)
-    with LLMBundle(memory.tenant_id, embd_model_config) as embedding_model:
+    embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(memory.tenant_id, LLMType.EMBEDDING, memory.embd_id)
+    with LLMBundle(embd_owner_tenant_id, embd_model_config) as embedding_model:
         if task_id:
             TaskService.update_progress(task_id, {"progress": 0.65, "progress_msg": timestamp_to_date(current_timestamp())+ " " + "Prepared embedding model."})
         vector_list, _ = embedding_model.encode([msg["content"] for msg in message_list])
@@ -242,8 +242,8 @@ def query_message(filter_dict: dict, params: dict):
     question = params["query"]
     question = question.strip()
     memory = memory_list[0]
-    embd_model_config = get_model_config_from_provider_instance(memory.tenant_id, LLMType.EMBEDDING, memory.embd_id)
-    embd_model = LLMBundle(memory.tenant_id, embd_model_config)
+    embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(memory.tenant_id, LLMType.EMBEDDING, memory.embd_id)
+    embd_model = LLMBundle(embd_owner_tenant_id, embd_model_config)
     match_dense = get_vector(question, embd_model, similarity=params["similarity_threshold"])
     match_text, _ = MsgTextQuery().question(question, min_match=params["similarity_threshold"])
     keywords_similarity_weight = params.get("keywords_similarity_weight", 0.7)

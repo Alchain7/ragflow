@@ -79,7 +79,7 @@ from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.task_service import TaskService, has_canceled, CANVAS_DEBUG_DOC_ID, GRAPH_RAPTOR_FAKE_DOC_ID
 from api.db.services.file2document_service import File2DocumentService
-from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type, get_model_config_from_provider_instance
+from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type, get_model_config_from_provider_instance, get_model_config_from_provider_instance_with_fallback
 from common.versions import get_ragflow_version
 from api.db.db_models import close_connection
 from rag.app import laws, paper, presentation, manual, qa, table, book, resume, picture, naive, one, audio, email, tag
@@ -799,8 +799,8 @@ async def run_dataflow(task: dict):
             set_progress(task_id, prog=0.82, msg="\n-------------------------------------\nStart to embedding...")
             e, kb = KnowledgebaseService.get_by_id(task["kb_id"])
             embedding_id = kb.embd_id
-            embd_model_config = get_model_config_from_provider_instance(task["tenant_id"], LLMType.EMBEDDING, embedding_id)
-            embedding_model = LLMBundle(task["tenant_id"], embd_model_config)
+            embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(task["tenant_id"], LLMType.EMBEDDING, embedding_id)
+            embedding_model = LLMBundle(embd_owner_tenant_id, embd_model_config)
 
             @timeout(60)
             def batch_encode(txts):
@@ -1398,10 +1398,11 @@ async def do_handle_task(task):
     try:
         # bind embedding model
         if task_embedding_id:
-            embd_model_config = get_model_config_from_provider_instance(task_tenant_id, LLMType.EMBEDDING, task_embedding_id)
+            embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(task_tenant_id, LLMType.EMBEDDING, task_embedding_id)
         else:
+            embd_owner_tenant_id = task_tenant_id
             embd_model_config = get_tenant_default_model_by_type(task_tenant_id, LLMType.EMBEDDING)
-        embedding_model = LLMBundle(task_tenant_id, embd_model_config, lang=task_language)
+        embedding_model = LLMBundle(embd_owner_tenant_id, embd_model_config, lang=task_language)
         vts, _ = embedding_model.encode(["ok"])
         vector_size = len(vts[0])
     except Exception as e:

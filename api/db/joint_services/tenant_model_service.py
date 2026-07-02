@@ -25,6 +25,7 @@ from api.db.services.tenant_model_instance_service import TenantModelInstanceSer
 from api.db.services.tenant_model_service import TenantModelService
 
 logger = logging.getLogger(__name__)
+PLATFORM_MODEL_CONFIG_SETTING = "model_config.platform"
 
 
 def _factory_model_types(llm: dict) -> list[str]:
@@ -256,6 +257,102 @@ def get_model_config_from_provider_instance(tenant_id, model_type: str|enum.Enum
         if api_key_payload is not None:
             model_config["api_key_payload"] = api_key_payload
         return model_config
+
+
+def _model_type_value(model_type: str | enum.Enum) -> str:
+    return model_type if isinstance(model_type, str) else model_type.value
+
+
+def _iter_setting_records(records):
+    try:
+        return list(records)
+    except TypeError:
+        return [records] if records else []
+
+
+def _get_system_settings_service():
+    service = globals().get("SystemSettingsService")
+    if service is not None:
+        return service
+    from api.db.services.system_settings_service import SystemSettingsService
+
+    return SystemSettingsService
+
+
+def _load_platform_model_config():
+    records = _iter_setting_records(_get_system_settings_service().get_by_name(PLATFORM_MODEL_CONFIG_SETTING))
+    if not records:
+        return {}
+    value = getattr(records[0], "value", "") or ""
+    try:
+        return json.loads(value) if isinstance(value, str) else value
+    except json.JSONDecodeError:
+        logging.warning("Invalid platform model config JSON in system settings")
+        return {}
+
+
+def _model_id_from_platform_entry(entry):
+    if isinstance(entry, str):
+        return entry
+    if not isinstance(entry, dict):
+        return ""
+    if entry.get("model_id"):
+        return str(entry["model_id"])
+    model_name = entry.get("model_name") or entry.get("name")
+    model_instance = entry.get("model_instance") or entry.get("instance_name") or "default"
+    model_provider = entry.get("model_provider") or entry.get("provider_name")
+    if model_name and model_instance and model_provider:
+        return f"{model_name}@{model_instance}@{model_provider}"
+    return ""
+
+
+def _platform_config_model_ids(config, model_type_val):
+    model_ids = set()
+    models = (config or {}).get("models") or {}
+    if isinstance(models, dict):
+        entries = models.get(model_type_val) or []
+        if isinstance(entries, (str, dict)):
+            entries = [entries]
+        for entry in entries if isinstance(entries, list) else []:
+            model_id = _model_id_from_platform_entry(entry)
+            if model_id:
+                model_ids.add(model_id)
+    elif isinstance(models, list):
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            entry_type = entry.get("model_type") or entry.get("config_model_type")
+            if entry_type != model_type_val:
+                continue
+            model_id = _model_id_from_platform_entry(entry)
+            if model_id:
+                model_ids.add(model_id)
+
+    defaults = (config or {}).get("defaults") or {}
+    default_entry = defaults.get(model_type_val)
+    default_model_id = _model_id_from_platform_entry(default_entry)
+    if default_model_id:
+        model_ids.add(default_model_id)
+    return model_ids
+
+
+def get_model_config_from_provider_instance_with_fallback(tenant_id, model_type: str | enum.Enum, model_name: str):
+    try:
+        return tenant_id, get_model_config_from_provider_instance(tenant_id, model_type, model_name)
+    except LookupError as original_error:
+        config = _load_platform_model_config()
+        platform_tenant_id = (config or {}).get("tenant_id")
+        model_type_val = _model_type_value(model_type)
+        if (
+            platform_tenant_id
+            and platform_tenant_id != tenant_id
+            and model_name in _platform_config_model_ids(config, model_type_val)
+        ):
+            try:
+                return platform_tenant_id, get_model_config_from_provider_instance(platform_tenant_id, model_type, model_name)
+            except LookupError:
+                pass
+        raise original_error
 
 
 def get_api_key(tenant_id: str, model_name: str):

@@ -33,7 +33,8 @@ from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.joint_services.memory_message_service import handle_save_to_memory_task
 from api.db.joint_services.tenant_model_service import (
     get_tenant_default_model_by_type,
-    get_model_config_from_provider_instance
+    get_model_config_from_provider_instance,
+    get_model_config_from_provider_instance_with_fallback,
 )
 from api.db.services.llm_service import LLMBundle
 from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID
@@ -214,14 +215,15 @@ class TaskHandler:
 
         try:
             if task_embedding_id:
-                embd_model_config = get_model_config_from_provider_instance(
+                embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(
                     task_tenant_id, LLMType.EMBEDDING, task_embedding_id
                 )
             else:
+                embd_owner_tenant_id = task_tenant_id
                 embd_model_config = get_tenant_default_model_by_type(
                     task_tenant_id, LLMType.EMBEDDING
                 )
-            embedding_model = LLMBundle(task_tenant_id, embd_model_config, lang=task_language)
+            embedding_model = LLMBundle(embd_owner_tenant_id, embd_model_config, lang=task_language)
             vts, _ = embedding_model.encode(["ok"])
             return embedding_model, len(vts[0])
         except Exception as e:

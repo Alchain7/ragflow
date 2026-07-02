@@ -154,7 +154,7 @@ async def create(tenant_id: str = None):
     try:
         if not tenant_id:
             tenant_id = current_user.id
-        success, result = await dataset_api_service.create_dataset(tenant_id, req)
+        success, result = await dataset_api_service.create_dataset(tenant_id, req, user=current_user)
         if success:
             return get_result(data=result)
         else:

@@ -38,7 +38,7 @@ from api.db.services.canvas_service import UserCanvasService
 from api.db.services.document_service import DocumentService
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.pipeline_operation_log_service import PipelineOperationLogService
-from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance
+from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance_with_fallback
 from common.connection_utils import timeout
 from common.constants import LLMType, PipelineTaskType
 from common.metadata_utils import update_metadata_to
@@ -253,11 +253,11 @@ class DataflowService:
             self._progress(prog=0.82, msg="\n-------------------------------------\nStart to embedding...")
             e, kb = self._get_kb_by_id(ctx.kb_id)
             embedding_id = kb.embd_id
-            embd_model_config = get_model_config_from_provider_instance(
+            embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(
                 ctx.tenant_id, LLMType.EMBEDDING, embedding_id
             )
             from api.db.services.llm_service import LLMBundle
-            with LLMBundle(ctx.tenant_id, embd_model_config) as embedding_model:
+            with LLMBundle(embd_owner_tenant_id, embd_model_config) as embedding_model:
 
                 # Prepare texts for embedding using EmbeddingUtils
                 texts = EmbeddingUtils.prepare_texts_for_dataflow_embedding(chunks)

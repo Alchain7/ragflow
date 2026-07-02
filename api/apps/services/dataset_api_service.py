@@ -18,8 +18,9 @@ import json
 import os
 import re
 
-from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance
-from common.constants import PAGERANK_FLD
+from api.apps.services import model_config_service
+from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance, get_model_config_from_provider_instance_with_fallback
+from common.constants import LLMType, PAGERANK_FLD
 from common import settings
 from api.db.db_models import File
 from api.db.services.department_service import MissingDepartmentError, UserDepartmentService
@@ -84,7 +85,7 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
     return data
 
 
-async def create_dataset(tenant_id: str, req: dict):
+async def create_dataset(tenant_id: str, req: dict, user=None):
     """
     Create a new dataset.
 
@@ -128,7 +129,16 @@ async def create_dataset(tenant_id: str, req: dict):
     ok, t = TenantService.get_by_id(tenant_id)
     if not ok:
         return False, "Tenant not found"
-    if not create_dict.get("embd_id"):
+    if user is not None:
+        ok, resolved_model = model_config_service.resolve_model_for_request(
+            user,
+            LLMType.EMBEDDING,
+            create_dict.get("embd_id") or None,
+        )
+        if not ok:
+            return False, resolved_model
+        create_dict["embd_id"] = resolved_model.get("model_id") or create_dict.get("embd_id")
+    elif not create_dict.get("embd_id"):
         create_dict["embd_id"] = t.embd_id
     else:
         ok, err = verify_embedding_availability(create_dict["embd_id"], tenant_id)
@@ -1130,10 +1140,11 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
     if langs:
         _question = await cross_languages(kb.tenant_id, None, _question, langs)
     if kb.embd_id:
-        embd_model_config = get_model_config_from_provider_instance(kb.tenant_id, LLMType.EMBEDDING, kb.embd_id)
+        embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(kb.tenant_id, LLMType.EMBEDDING, kb.embd_id)
     else:
+        embd_owner_tenant_id = kb.tenant_id
         embd_model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.EMBEDDING)
-    embd_mdl = LLMBundle(kb.tenant_id, embd_model_config)
+    embd_mdl = LLMBundle(embd_owner_tenant_id, embd_model_config)
 
     rerank_mdl = None
     rerank_id = search_config.get("rerank_id") or req.get("rerank_id")
@@ -1310,8 +1321,8 @@ def check_embedding(dataset_id: str, tenant_id: str, req: dict):
     if not ok:
         return False, err
 
-    embd_model_config = get_model_config_from_provider_instance(kb.tenant_id, LLMType.EMBEDDING, embd_id)
-    emb_mdl = LLMBundle(kb.tenant_id, embd_model_config)
+    embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(kb.tenant_id, LLMType.EMBEDDING, embd_id)
+    emb_mdl = LLMBundle(embd_owner_tenant_id, embd_model_config)
 
     n = int(req.get("check_num", 5))
     samples = sample_random_chunks_with_vectors(settings.docStoreConn, tenant_id=kb.tenant_id, kb_id=dataset_id, n=n)
@@ -1501,10 +1512,11 @@ async def search_datasets(tenant_id: str, req: dict):
     if langs:
         _question = await cross_languages(kb.tenant_id, None, _question, langs)
     if kb.embd_id:
-        embd_model_config = get_model_config_from_provider_instance(kb.tenant_id, LLMType.EMBEDDING, kb.embd_id)
+        embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(kb.tenant_id, LLMType.EMBEDDING, kb.embd_id)
     else:
+        embd_owner_tenant_id = kb.tenant_id
         embd_model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.EMBEDDING)
-    embd_mdl = LLMBundle(kb.tenant_id, embd_model_config)
+    embd_mdl = LLMBundle(embd_owner_tenant_id, embd_model_config)
 
     rerank_mdl = None
     rerank_id = search_config.get("rerank_id") or req.get("rerank_id")
