@@ -378,7 +378,7 @@ def list_datasets(tenant_id):
         return get_error_argument_result(err)
 
     try:
-        success, result = dataset_api_service.list_datasets(tenant_id, args)
+        success, result = dataset_api_service.list_datasets(tenant_id, args, _current_ruoyi_token())
         if success:
             return get_result(data=result.get("data"), total=result.get("total"))
         else:

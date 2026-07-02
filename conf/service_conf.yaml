@@ -153,7 +153,7 @@ user_default_llm:
 authentication:
   provider: ruoyi
   ruoyi:
-    base_url: 'http://47.109.108.176:19999/api'
+    base_url: 'http://127.0.0.1:19999/api'
     login_path: '/auth/login'
     userinfo_path: '/system/user/getInfo'
     logout_path: '/auth/logout'

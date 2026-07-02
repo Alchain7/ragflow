@@ -405,7 +405,7 @@ async def update_dataset(tenant_id: str, dataset_id: str, req: dict):
     return True, response_data
 
 
-def list_datasets(tenant_id: str, args: dict):
+def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
     """
     List datasets.
 
@@ -450,7 +450,7 @@ def list_datasets(tenant_id: str, args: dict):
     if shared_by_ids:
         source_scope = source_scope or "shared"
         owner_ids = shared_by_ids
-    if source_scope in {"self", "shared_out"}:
+    if source_scope == "self":
         owner_ids = [tenant_id]
 
     if owner_ids:
@@ -480,7 +480,7 @@ def list_datasets(tenant_id: str, args: dict):
         )
     except ValueError as exc:
         return False, str(exc)
-    categories = list_knowledgebase_categories()
+    categories = list_knowledgebase_categories(ruoyi_token)
     category_labels = {item["value"]: item["label"] for item in categories}
     users = UserService.get_by_ids([m["tenant_id"] for m in kbs])
     user_map = {m.id: m.to_dict() for m in users}
@@ -500,20 +500,160 @@ def get_dataset_categories(ruoyi_token: str | None = None):
     return True, list_knowledgebase_categories(ruoyi_token)
 
 
+def _clean_share_option_text(value) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _clean_share_option_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                return _clean_share_option_list(json.loads(text))
+            except Exception:
+                pass
+        return [item.strip() for item in text.split(",") if item.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [_clean_share_option_text(item) for item in value if _clean_share_option_text(item)]
+    text = _clean_share_option_text(value)
+    return [text] if text else []
+
+
+def _share_option_matches_keyword(item: dict, keyword: str) -> bool:
+    keyword = (keyword or "").strip().lower()
+    if not keyword:
+        return True
+    values = [
+        item.get("id"),
+        item.get("label"),
+        item.get("description"),
+    ]
+    raw = item.get("raw") or {}
+    if isinstance(raw, dict):
+        values.extend(raw.values())
+    return any(keyword in _clean_share_option_text(value).lower() for value in values)
+
+
+def _paginate_share_options(items: list[dict], page: int, page_size: int) -> dict:
+    page = max(int(page or 1), 1)
+    page_size = max(int(page_size or 20), 1)
+    total = len(items)
+    start = (page - 1) * page_size
+    return {"items": items[start:start + page_size], "total": total}
+
+
+def _get_local_synced_users():
+    try:
+        return UserService.query(status=StatusEnum.VALID.value)
+    except TypeError:
+        return UserService.query()
+
+
+def _search_local_share_options(target_type: str, keyword: str = "", page: int = 1, page_size: int = 20) -> dict:
+    target_type = (target_type or "").strip().lower()
+    if target_type not in {"user", "role", "dept"}:
+        raise ValueError("target_type must be one of user, role, dept")
+
+    users = list(_get_local_synced_users() or [])
+    items: list[dict] = []
+    seen: set[str] = set()
+    if target_type == "user":
+        for user in users:
+            target_id = _clean_share_option_text(getattr(user, "ruoyi_user_id", "")) or _clean_share_option_text(getattr(user, "id", ""))
+            if not target_id or target_id in seen:
+                continue
+            seen.add(target_id)
+            item = {
+                "type": "user",
+                "id": target_id,
+                "label": (
+                    _clean_share_option_text(getattr(user, "nickname", ""))
+                    or _clean_share_option_text(getattr(user, "name", ""))
+                    or _clean_share_option_text(getattr(user, "id_card", ""))
+                    or target_id
+                ),
+                "description": _clean_share_option_text(getattr(user, "id_card", "")),
+                "raw": {
+                    "ragflow_user_id": _clean_share_option_text(getattr(user, "id", "")),
+                    "ruoyi_user_id": _clean_share_option_text(getattr(user, "ruoyi_user_id", "")),
+                    "id_card": _clean_share_option_text(getattr(user, "id_card", "")),
+                    "name": _clean_share_option_text(getattr(user, "name", "")),
+                    "nickname": _clean_share_option_text(getattr(user, "nickname", "")),
+                },
+            }
+            if _share_option_matches_keyword(item, keyword):
+                items.append(item)
+    elif target_type == "role":
+        for user in users:
+            for role in _clean_share_option_list(getattr(user, "ruoyi_roles", [])):
+                if role in seen:
+                    continue
+                seen.add(role)
+                item = {"type": "role", "id": role, "label": role, "description": role, "raw": {"roleKey": role}}
+                if _share_option_matches_keyword(item, keyword):
+                    items.append(item)
+    else:
+        for user in users:
+            dept_id = _clean_share_option_text(getattr(user, "org_code", ""))
+            if not dept_id or dept_id in seen:
+                continue
+            seen.add(dept_id)
+            dept_name = _clean_share_option_text(getattr(user, "org_name", "")) or dept_id
+            item = {"type": "dept", "id": dept_id, "label": dept_name, "description": "", "raw": {"deptId": dept_id, "deptName": dept_name}}
+            if _share_option_matches_keyword(item, keyword):
+                items.append(item)
+
+    items.sort(key=lambda item: (item.get("label") or "", item.get("id") or ""))
+    return _paginate_share_options(items, page, page_size)
+
+
+def _user_has_ruoyi_admin_role(tenant_id: str) -> bool:
+    try:
+        ok, user = UserService.get_by_id(tenant_id)
+    except Exception:
+        logging.exception("Failed to load user for ACL management: user_id=%s", tenant_id)
+        return False
+    if not ok or not user:
+        return False
+    if bool(getattr(user, "is_superuser", False)):
+        return True
+    return "admin" in {role.lower() for role in _clean_share_option_list(getattr(user, "ruoyi_roles", []))}
+
+
+def _can_manage_dataset_acl(dataset_id: str, tenant_id: str) -> bool:
+    return KnowledgebaseService.is_owner(dataset_id, tenant_id) or _user_has_ruoyi_admin_role(tenant_id)
+
+
 def get_share_options(ruoyi_token: str, target_type: str, keyword: str = "", page: int = 1, page_size: int = 20):
     if not ruoyi_token:
         return False, "RuoYi token is required"
-    return True, search_share_options(target_type, ruoyi_token, keyword, page, page_size)
+    try:
+        result = search_share_options(target_type, ruoyi_token, keyword, page, page_size)
+    except ValueError:
+        raise
+    except Exception as exc:
+        logging.warning("Failed to load RuoYi share options, fallback to local users: %s", exc)
+        result = {"items": [], "total": 0}
+    if result.get("items") or int(result.get("total") or 0) > 0:
+        return True, result
+    return True, _search_local_share_options(target_type, keyword, page, page_size)
+
 
 
 def get_dataset_acl(dataset_id: str, tenant_id: str):
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not _can_manage_dataset_acl(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
     return True, KnowledgebaseAclService.list_by_kb_id(dataset_id)
 
 
 def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict]):
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not _can_manage_dataset_acl(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
     return True, KnowledgebaseAclService.replace_by_kb_id(dataset_id, items or [], tenant_id)
 
@@ -1041,7 +1181,6 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
     from api.db.services.doc_metadata_service import DocMetadataService
     from api.db.services.llm_service import LLMBundle
     from api.db.services.search_service import SearchService
-    from api.db.services.user_service import UserTenantService
     from common.constants import LLMType
     from common.metadata_utils import apply_meta_data_filter
     from rag.app.tag import label_question
@@ -1127,14 +1266,7 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
             metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs([dataset_id]),
         )
 
-    tenant_ids = []
-    tenants = UserTenantService.query(user_id=tenant_id)
-    for tenant in tenants:
-        if KnowledgebaseService.query(tenant_id=tenant.tenant_id, id=dataset_id):
-            tenant_ids.append(tenant.tenant_id)
-            break
-    else:
-        return False, "Only owner of dataset authorized for this operation."
+    tenant_ids = [kb.tenant_id]
 
     _question = question
     if langs:
@@ -1404,7 +1536,6 @@ async def search_datasets(tenant_id: str, req: dict):
     from api.db.services.doc_metadata_service import DocMetadataService
     from api.db.services.llm_service import LLMBundle
     from api.db.services.search_service import SearchService
-    from api.db.services.user_service import UserTenantService
     from common.constants import LLMType
     from common.metadata_utils import apply_meta_data_filter
     from rag.app.tag import label_question
@@ -1498,14 +1629,9 @@ async def search_datasets(tenant_id: str, req: dict):
             metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(kb_ids),
         )
 
-    tenant_ids = []
-    tenants = UserTenantService.query(user_id=tenant_id)
-    for tenant in tenants:
-        if any(KnowledgebaseService.query(tenant_id=tenant.tenant_id, id=kb_id) for kb_id in kb_ids):
-            tenant_ids.append(tenant.tenant_id)
-            break
-    else:
-        return False, "Only owner of datasets authorized for this operation."
+    tenant_ids = list(dict.fromkeys([kb.tenant_id for kb in kbs if kb.tenant_id]))
+    if not tenant_ids:
+        return False, "Datasets not found!"
 
     kb = kbs[0]
     _question = question

@@ -188,6 +188,10 @@ class KnowledgebaseAclService(CommonService):
         )
 
     @classmethod
+    def shared_kb_id_query(cls):
+        return cls.model.select(cls.model.kb_id).where(cls.model.access_level == ACL_ACCESS_VIEWER)
+
+    @classmethod
     @DB.connection_context()
     def has_view_access(cls, kb_id: str, user_id: str) -> bool:
         subject_filter = cls._subject_filter(cls.get_subject_for_user_id(user_id))

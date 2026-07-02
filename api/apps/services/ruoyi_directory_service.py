@@ -25,16 +25,6 @@ from rag.utils.redis_conn import REDIS_CONN
 
 RAGFLOW_KB_CATEGORY_DICT_TYPE = "ragflow_kb_category"
 
-DEFAULT_KB_CATEGORIES = [
-    {"label": "通识类", "value": "general", "sort": 1},
-    {"label": "指挥决策类", "value": "command_decision", "sort": 2},
-    {"label": "刑事侦查类", "value": "criminal_investigation", "sort": 3},
-    {"label": "基础管控类", "value": "basic_control", "sort": 4},
-    {"label": "执法监督类", "value": "law_supervision", "sort": 5},
-    {"label": "民生服务类", "value": "public_service", "sort": 6},
-    {"label": "交通管理类", "value": "traffic_management", "sort": 7},
-]
-
 
 def _dict_cache_key(dict_type: str) -> str:
     return f"sys_dict:{dict_type}"
@@ -202,7 +192,7 @@ def list_knowledgebase_categories(token: str | None = None, *, client: RuoyiDire
                 return categories
         except Exception as exc:
             logging.warning("Failed to load RuoYi dict %s: %s", RAGFLOW_KB_CATEGORY_DICT_TYPE, exc)
-    return DEFAULT_KB_CATEGORIES
+    return []
 
 
 def search_share_options(target_type: str, token: str, keyword: str = "", page: int = 1, page_size: int = 20) -> dict[str, Any]:

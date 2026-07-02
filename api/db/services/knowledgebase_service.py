@@ -516,15 +516,21 @@ class KnowledgebaseService(CommonService):
         if shared_by_ids:
             kbs = kbs.where(cls.model.tenant_id.in_(shared_by_ids))
 
-        kbs = kbs.where(cls._visibility_and_status_filter(joined_tenant_ids, user_id))
+        visibility_filter = cls._visibility_and_status_filter(joined_tenant_ids, user_id)
+        if source_scope == "shared_out":
+            visibility_filter = visibility_filter | cls.model.id.in_(KnowledgebaseAclService.shared_out_kb_id_query(user_id))
+        kbs = kbs.where(visibility_filter)
         if source_scope == "self":
             kbs = kbs.where(cls.model.tenant_id == user_id)
         elif source_scope == "shared":
             kbs = kbs.where(cls.model.tenant_id != user_id)
         elif source_scope == "shared_out":
             kbs = kbs.where(
-                (cls.model.tenant_id == user_id)
-                & cls.model.id.in_(KnowledgebaseAclService.shared_out_kb_id_query(user_id))
+                (
+                    (cls.model.tenant_id == user_id)
+                    & cls.model.id.in_(KnowledgebaseAclService.shared_kb_id_query())
+                )
+                | cls.model.id.in_(KnowledgebaseAclService.shared_out_kb_id_query(user_id))
             )
 
         if desc:

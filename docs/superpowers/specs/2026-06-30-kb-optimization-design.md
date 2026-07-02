@@ -36,7 +36,8 @@ The category value is stored on `knowledgebase.category`. Labels are loaded in t
 
 1. Redis key `sys_dict:ragflow_kb_category`
 2. RuoYi dictionary API
-3. local fallback constants
+
+If neither source has data, the category list is empty; category definitions must be maintained in RuoYi dictionary data.
 
 The frontend keeps a category selector in create and settings forms. Category is optional for historical compatibility, but new business usage should choose one of the seven supported values.
 
