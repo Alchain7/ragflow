@@ -945,7 +945,7 @@ RuoYi /system/user/getInfo
 RAGFlow 匹配或创建内部用户
         |
         v
-返回 RAGFlow token / session 给前端
+返回 RuoYi token，并由 RAGFlow 后端在后续请求中解析和映射成本地影子用户
 ```
 
 ### 三、service_conf.yaml 配置方式
@@ -998,8 +998,9 @@ Authorization: Bearer <ruoyi_token>
 
 6. RAGFlow 从 `getInfo` 返回结果中读取 `user`、`roles`、`permissions`、`dept` 等信息。
 7. RAGFlow 根据字段映射规则匹配或创建本系统内部用户。
-8. RAGFlow 生成自己的登录 token / session，返回给前端。
-9. 前端后续访问 RAGFlow 知识库、聊天、文件等接口时，继续使用 RAGFlow 返回的登录态。
+8. RAGFlow 更新本地影子用户的登录时间和本地访问标记。
+9. 当前落地版本返回 RuoYi `access_token` 给前端，前端后续访问 RAGFlow 知识库、聊天、文件等接口时继续携带该 token。
+10. RAGFlow 后端在 `@login_required` 链路中识别 RuoYi JWT，调用 RuoYi 用户信息接口并映射成本地 `current_user`。
 
 ### 五、字段映射关系
 
@@ -1113,8 +1114,178 @@ RuoYi 登录改造完成后至少验证：
 4. 首次登录的新 RuoYi 用户，会在 RAGFlow 中创建内部用户。
 5. 已存在旧 RAGFlow 用户时，能通过 `idCard == sys_user.user_name` 命中旧用户，并补写 `ruoyi_user_id`。
 6. 旧用户登录后仍能看到原来的知识库、文件、聊天和 API Token。
-7. 前端后续业务接口使用的是 RAGFlow token / session，而不是直接拿 RuoYi token 调 RAGFlow。
+7. 当前落地版本中，前端后续业务接口继续携带 RuoYi token；RAGFlow 后端负责解析该 token 并映射成本地影子用户。
 8. RuoYi 角色为 `common` 的用户进入系统后，能按普通用户权限使用 RAGFlow。
 9. RuoYi 角色为 `editor` 或 `admin` 的用户，能按特殊角色权限使用模型配置等能力。
 
 一句话总结：RuoYi 登录改造的核心不是“把登录接口地址换一下”，而是让 RuoYi 做身份认证源，让 RAGFlow 做业务账号映射和登录态承接，并通过兼容匹配保护旧用户已有数据。
+
+## 2026-07-03 最近一周工程化改动逻辑汇总
+
+### 一、整体架构思路
+
+最近一周的改动可以归纳为一条主线：用 RuoYi 补齐企业后台基础能力，用 RAGFlow 保持 AI、知识库、检索和问答能力。
+
+两者分工如下：
+
+| 系统 | 职责 |
+| --- | --- |
+| RuoYi | 登录认证、用户、部门、角色、权限、字典等企业基础能力。 |
+| RAGFlow | 文档解析、知识库、向量检索、RAG 问答、聊天、模型调用和 AI 业务数据。 |
+
+这次改造不是简单地把登录接口换成 RuoYi，而是形成了完整的企业化链路：
+
+```text
+RuoYi 用户身份
+  -> RAGFlow 影子用户
+  -> RuoYi 角色/部门快照
+  -> 模型配置权限
+  -> 聊天配置权限
+  -> 知识库 ACL 可见范围
+  -> RAG 问答运行时权限和配置生效
+```
+
+### 二、身份和用户逻辑
+
+当前落地版本中，RuoYi 是身份源，RAGFlow 是业务系统。
+
+登录时：
+
+1. 前端调用 RAGFlow `/api/v1/auth/login`。
+2. RAGFlow 调用 RuoYi `/auth/login`。
+3. RuoYi 返回 `access_token`。
+4. RAGFlow 使用该 token 调用 RuoYi `/system/user/getInfo`。
+5. RAGFlow 根据 `ruoyi_user_id` 或 `id_card` 找到或创建本地影子用户。
+6. 前端后续继续携带 RuoYi token 访问 RAGFlow。
+7. RAGFlow 在鉴权层解析 RuoYi token，并映射成本地 `current_user`。
+
+关键点：
+
+- `ruoyi_user_id` 是稳定绑定字段。
+- `id_card` 兼容旧用户，对应 RuoYi `userName`。
+- `ruoyi_roles` 用于判断 `admin/editor/common`。
+- `org_code`、`org_name` 用于部门归属和 ACL 部门权限。
+- `ruoyi_dept_ancestors` 用于判断“包含下级部门”的授权。
+
+### 三、模型配置逻辑
+
+模型配置解决的是“当前用户可以用哪些模型、默认用哪个模型”。
+
+配置范围分三层：
+
+| 范围 | 含义 |
+| --- | --- |
+| `platform` | 平台统一模型配置，由管理员维护。 |
+| `personal` | 个人模型配置，给 `editor/admin` 使用。 |
+| `effective` | 最终生效配置，运行时实际读取。 |
+
+角色规则：
+
+| 角色 | 能力 |
+| --- | --- |
+| `common` | 只能使用平台配置，不允许写模型配置。 |
+| `editor` | 可以维护个人配置，不能维护平台配置。 |
+| `admin` | 可以维护平台配置和个人配置。 |
+
+核心收益：
+
+- 普通用户不用配置模型也能聊天。
+- 管理员可以统一维护默认聊天模型、embedding 模型、rerank 模型等。
+- 特殊角色仍可按需要使用个人模型配置。
+
+### 四、聊天配置逻辑
+
+聊天配置解决的是“聊天时使用哪些知识库、Prompt、检索参数和生成参数”。
+
+平台聊天配置保存到 `system_settings` 的 `chat_config.platform` 中；个人聊天配置沿用 `dialog` 表已有字段，通过 `prompt_config._chat_config_source` 标记来源。
+
+配置来源：
+
+| 来源 | 含义 |
+| --- | --- |
+| `platform` | 使用统一平台聊天配置。 |
+| `personal` | 使用当前聊天自己的个性化配置。 |
+
+当前规则：
+
+1. 新建聊天默认使用平台配置。
+2. `common` 用户不展示聊天设置入口，也不能写聊天设置字段。
+3. `editor` 可以编辑个人配置，也可以切回平台配置。
+4. `admin` 可以编辑平台配置和个人配置。
+5. 运行时根据用户角色和 `chat_config_source` 计算最终生效配置。
+
+查漏补缺点：
+
+- 平台聊天配置不应该强制绑定平台知识库。实际聊天使用哪些知识库，以用户在聊天对话框中选择的知识库为准。
+- 平台配置适合维护默认模型、Prompt、相似度阈值、Top N、rerank 等通用参数。
+- 知识库是具体业务上下文，应由用户在聊天中按问题选择，避免所有用户默认带入不相关知识库。
+
+### 五、无知识库通用聊天逻辑
+
+RAGFlow 原逻辑容易把“无知识库聊天”也带入 RAG Prompt，导致用户没选知识库时仍返回“知识库中未找到答案”。
+
+现在逻辑是：
+
+| 场景 | 行为 |
+| --- | --- |
+| 未选择知识库 | 使用通用聊天 Prompt，移除 `{knowledge}` 参数，不做知识库检索。 |
+| 已选择知识库 | 使用 RAG Prompt，保留 `{knowledge}` 参数，执行检索和引用。 |
+| 从有知识库切到无知识库 | 清理旧 RAG 空回答，避免历史污染。 |
+| 从无知识库切到有知识库 | 自动补回 `knowledge` 参数。 |
+
+最近补充调整：
+
+- 切换有无知识库时不再强制改写 `quote`，引用开关保留用户选择。
+
+### 六、知识库治理逻辑
+
+知识库现在不只是个人资源，而是企业知识资产，需要分类、部门归属、可见范围和只读权限。
+
+新增能力：
+
+| 能力 | 说明 |
+| --- | --- |
+| 分类 | `category` 来自 RuoYi 字典 `ragflow_kb_category`。 |
+| 创建部门 | 知识库创建时写入当前用户 `department_id`、`department_name`。 |
+| 文档部门 | 文档上传时写入当前用户 `department_id`、`department_name`。 |
+| ACL 分享 | 可以分享给 RuoYi 用户、角色、部门。 |
+| 包含下级部门 | 部门分享可通过 `include_children` 覆盖下级部门。 |
+| 只读访问 | ACL viewer 可以看和检索，但不能改。 |
+| 文档范围 | ACL 可以通过 `document_ids` 限定只分享某些文档。 |
+
+权限规则：
+
+| 用户类型 | 能力 |
+| --- | --- |
+| owner | 全部读写能力，包括上传、删除、解析、分享。 |
+| team 可见用户 | 沿用原 RAGFlow team 可见逻辑。 |
+| ACL viewer | 可以查看知识库、文档、检索和聊天引用；不能修改、上传、删除、解析或改分享。 |
+
+查漏补缺点：
+
+- `department_id` 是资源创建部门，不等于 ACL 分享部门。
+- `acl_target_type + acl_target_id` 表示“分享给谁”，必须成对出现。
+- `file_scope=all` 或空 `document_ids` 表示该 ACL 可看整个知识库。
+- `file_scope=selected` 且有 `document_ids` 时，只能看指定文档。
+- 前端隐藏按钮只是体验，后端仍必须做 owner/ACL 权限校验。
+
+### 七、前后端职责边界
+
+前端负责：
+
+1. 根据 `ruoyiRoles` 和后端返回的权限字段控制入口展示。
+2. 分类、分享对象、聊天配置等都从后端接口读取，不写死业务数据。
+3. `readonly=true` 时隐藏或禁用写操作。
+4. 新建知识库、上传文档时不提交部门字段。
+5. 展示后端返回的明确错误，例如缺少部门。
+
+后端负责：
+
+1. 认证和当前用户解析。
+2. 用户、角色、部门快照同步。
+3. 模型配置、聊天配置的最终生效计算。
+4. 知识库 ACL、文档范围和 owner 权限校验。
+5. 部门字段写入和缺部门阻断。
+6. 无知识库和有知识库聊天模式归一化。
+
+一句话总结：前端做体验控制，后端做最终规则；RuoYi 提供身份和组织来源，RAGFlow 根据这些身份信息决定模型、聊天、知识库和文档在企业内部如何可见、如何使用、如何回答。
