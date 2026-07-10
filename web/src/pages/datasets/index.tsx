@@ -5,11 +5,14 @@ import ListFilterBar from '@/components/list-filter-bar';
 import { RenameDialog } from '@/components/rename-dialog';
 import { Button } from '@/components/ui/button';
 import { RAGFlowPagination } from '@/components/ui/ragflow-pagination';
-import { useFetchNextKnowledgeListByPage } from '@/hooks/use-knowledge-request';
+import {
+  useFetchKnowledgeCategories,
+  useFetchNextKnowledgeListByPage,
+} from '@/hooks/use-knowledge-request';
 import { useQueryClient } from '@tanstack/react-query';
 import { pick } from 'lodash';
 import { Plus } from 'lucide-react';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router';
 import { DatasetCard } from './dataset-card';
@@ -40,6 +43,21 @@ export default function Datasets() {
   } = useFetchNextKnowledgeListByPage();
 
   const owners = useSelectOwners();
+  const { data: categories } = useFetchKnowledgeCategories();
+  const filters = useMemo(
+    () => [
+      ...owners,
+      {
+        field: 'category',
+        label: '分类',
+        list: categories.map((item) => ({
+          id: item.value,
+          label: item.label,
+        })),
+      },
+    ],
+    [owners, categories],
+  );
 
   const {
     datasetRenameLoading,
@@ -81,7 +99,7 @@ export default function Datasets() {
               searchString={searchString}
               onSearchChange={handleInputChange}
               value={filterValue}
-              filters={owners}
+              filters={filters}
               onChange={handleFilterSubmit}
               icon={'datasets'}
             >

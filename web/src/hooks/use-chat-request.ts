@@ -2,6 +2,7 @@ import { FileUploadProps } from '@/components/file-upload';
 import message from '@/components/ui/message';
 import { ChatSearchParams } from '@/constants/chat';
 import {
+  IChatConfigResponse,
   IClientConversation,
   IConversation,
   IDialog,
@@ -34,6 +35,8 @@ export const enum ChatApiAction {
   CreateChat = 'createChat',
   UpdateChat = 'updateChat',
   PatchChat = 'patchChat',
+  FetchChatConfig = 'fetchChatConfig',
+  SetChatConfig = 'setChatConfig',
   FetchChat = 'fetchChat',
   FetchSessionList = 'fetchSessionList',
   FetchSession = 'fetchSession',
@@ -237,6 +240,78 @@ export const usePatchChat = () => {
   });
 
   return { data, loading, patchChat: mutateAsync };
+};
+
+export const useFetchChatConfig = (
+  scope: 'platform' | 'personal' | 'effective' = 'effective',
+  chatId?: string,
+  enabled = true,
+) => {
+  const {
+    data,
+    isFetching: loading,
+    refetch,
+  } = useQuery<IChatConfigResponse>({
+    queryKey: [ChatApiAction.FetchChatConfig, scope, chatId],
+    initialData: {} as IChatConfigResponse,
+    enabled,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    queryFn: async () => {
+      const { data } = await chatService.getChatConfig(
+        { params: { scope, chat_id: chatId } },
+        true,
+      );
+      return data?.data ?? ({} as IChatConfigResponse);
+    },
+  });
+
+  return { data, loading, refetch };
+};
+
+export const useSetChatConfig = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  const {
+    data,
+    isPending: loading,
+    mutateAsync,
+  } = useMutation({
+    mutationKey: [ChatApiAction.SetChatConfig],
+    mutationFn: async ({
+      scope,
+      chatId,
+      config,
+    }: {
+      scope: 'platform' | 'personal';
+      chatId?: string;
+      config: Record<string, any>;
+    }) => {
+      const { data } = await chatService.setChatConfig(
+        {
+          params: { scope, chat_id: chatId },
+          data: { config },
+        },
+        true,
+      );
+      if (data.code === 0) {
+        queryClient.invalidateQueries({
+          exact: false,
+          queryKey: [ChatApiAction.FetchChatConfig],
+        });
+        queryClient.invalidateQueries({ queryKey: [ChatApiAction.FetchChat] });
+        queryClient.invalidateQueries({
+          exact: false,
+          queryKey: [ChatApiAction.FetchChatList],
+        });
+        message.success(t('message.modified'));
+      }
+      return data;
+    },
+  });
+
+  return { data, loading, setChatConfig: mutateAsync };
 };
 
 export const useFetchChat = () => {

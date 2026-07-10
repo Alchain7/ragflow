@@ -14,11 +14,15 @@ export interface IConnector {
 
 export interface IDataset {
   avatar?: string;
+  category?: string;
+  category_label?: string;
   chunk_count: number;
   chunk_method: string;
   create_date: string;
   create_time: number;
   created_by: string;
+  department_id?: string;
+  department_name?: string;
   description?: string;
   document_count: number;
   embedding_model: string;
@@ -47,6 +51,33 @@ export interface IDataset {
   update_time: number;
   vector_similarity_weight: number;
   connectors: IConnector[];
+  is_owner?: boolean;
+  readonly?: boolean;
+}
+
+export interface IKnowledgeCategory {
+  label: string;
+  value: string;
+  sort?: number;
+}
+
+export type KnowledgeAclTargetType = 'user' | 'role' | 'dept';
+
+export interface IKnowledgeAclItem {
+  id?: string;
+  kb_id?: string;
+  target_type: KnowledgeAclTargetType;
+  target_id: string;
+  target_name?: string;
+  include_children?: boolean;
+  access_level?: 'viewer';
+}
+
+export interface IKnowledgeShareOption {
+  type: KnowledgeAclTargetType;
+  id: string;
+  label: string;
+  description?: string;
 }
 
 interface Parserconfig {
@@ -115,6 +146,8 @@ export interface IKnowledgeFile {
   create_date: string;
   create_time: number;
   created_by: string;
+  department_id?: string;
+  department_name?: string;
   id: string;
   kb_id: string;
   location: string;

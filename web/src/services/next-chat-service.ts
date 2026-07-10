@@ -4,6 +4,7 @@ import { registerNextServer } from '@/utils/register-server';
 const {
   createChat,
   listChats,
+  chatConfig,
   getChat,
   updateChat,
   patchChat,
@@ -31,6 +32,14 @@ const methods = {
   listChats: {
     url: listChats,
     method: 'get',
+  },
+  getChatConfig: {
+    url: chatConfig,
+    method: 'get',
+  },
+  setChatConfig: {
+    url: chatConfig,
+    method: 'put',
   },
   getChat: {
     url: getChat,

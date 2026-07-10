@@ -115,6 +115,7 @@ export default function DatasetSettings() {
         llm_id: '',
       },
       pipeline_id: '',
+      category: '',
       parse_type: ParseType.BuiltIn,
       pagerank: 0,
       connectors: [],
@@ -231,6 +232,7 @@ export default function DatasetSettings() {
     name: 'chunk_method',
     control: form.control,
   });
+  const isReadonly = !!knowledgeDetails?.readonly;
 
   useEffect(() => {
     if (parseType === ParseType.BuiltIn) {
@@ -302,79 +304,83 @@ export default function DatasetSettings() {
               >
                 <div className="flex-1 h-0 w-[768px] px-5 pt-5 overflow-y-auto scrollbar-auto">
                   <MainContainer className="text-text-secondary">
-                    <div className="text-base font-medium text-text-primary">
-                      {t('knowledgeConfiguration.baseInfo')}
-                    </div>
-                    <GeneralForm></GeneralForm>
+                    <fieldset disabled={isReadonly} className="contents">
+                      <div className="text-base font-medium text-text-primary">
+                        {t('knowledgeConfiguration.baseInfo')}
+                      </div>
+                      <GeneralForm></GeneralForm>
 
-                    <Divider />
-                    <div className="text-base font-medium text-text-primary">
-                      {t('knowledgeConfiguration.dataPipeline')}
-                    </div>
-                    <ParseTypeItem line={1} name="parse_type" />
-                    {parseType === ParseType.BuiltIn && (
-                      <ChunkMethodItem
-                        line={1}
-                        name="chunk_method"
-                      ></ChunkMethodItem>
-                    )}
-                    {parseType === ParseType.Pipeline && (
-                      <DataFlowSelect
-                        isMult={false}
-                        showToDataPipeline={true}
-                        formFieldName="pipeline_id"
-                        layout={FormLayout.Horizontal}
-                      />
-                    )}
+                      <Divider />
+                      <div className="text-base font-medium text-text-primary">
+                        {t('knowledgeConfiguration.dataPipeline')}
+                      </div>
+                      <ParseTypeItem line={1} name="parse_type" />
+                      {parseType === ParseType.BuiltIn && (
+                        <ChunkMethodItem
+                          line={1}
+                          name="chunk_method"
+                        ></ChunkMethodItem>
+                      )}
+                      {parseType === ParseType.Pipeline && (
+                        <DataFlowSelect
+                          isMult={false}
+                          showToDataPipeline={true}
+                          formFieldName="pipeline_id"
+                          layout={FormLayout.Horizontal}
+                        />
+                      )}
 
-                    {/* <Divider /> */}
-                    {parseType === ParseType.BuiltIn && <ChunkMethodForm />}
+                      {/* <Divider /> */}
+                      {parseType === ParseType.BuiltIn && <ChunkMethodForm />}
 
-                    {/* <LinkDataPipeline
+                      {/* <LinkDataPipeline
                     data={pipelineData}
                     handleLinkOrEditSubmit={handleLinkOrEditSubmit}
                   /> */}
-                    <Divider />
-                    <LinkDataSource
-                      data={sourceData}
-                      handleLinkOrEditSubmit={handleLinkOrEditSubmit}
-                      unbindFunc={unbindFunc}
-                      handleAutoParse={handleAutoParse}
-                    />
-                    <Divider />
-                    <div className="text-base font-medium text-text-primary">
-                      {t('knowledgeConfiguration.globalIndex')}
-                    </div>
-                    <GraphRagItems
-                      className="border-none p-0"
-                      data={graphRagGenerateData as IGenerateLogButtonProps}
-                      onDelete={() =>
-                        handleDeletePipelineTask(GenerateType.KnowledgeGraph)
-                      }
-                    ></GraphRagItems>
-                    <Divider />
-                    <RaptorFormFields
-                      data={raptorGenerateData as IGenerateLogButtonProps}
-                      onDelete={() =>
-                        handleDeletePipelineTask(GenerateType.Raptor)
-                      }
-                    ></RaptorFormFields>
+                      <Divider />
+                      <LinkDataSource
+                        data={sourceData}
+                        handleLinkOrEditSubmit={handleLinkOrEditSubmit}
+                        unbindFunc={unbindFunc}
+                        handleAutoParse={handleAutoParse}
+                      />
+                      <Divider />
+                      <div className="text-base font-medium text-text-primary">
+                        {t('knowledgeConfiguration.globalIndex')}
+                      </div>
+                      <GraphRagItems
+                        className="border-none p-0"
+                        data={graphRagGenerateData as IGenerateLogButtonProps}
+                        onDelete={() =>
+                          handleDeletePipelineTask(GenerateType.KnowledgeGraph)
+                        }
+                      ></GraphRagItems>
+                      <Divider />
+                      <RaptorFormFields
+                        data={raptorGenerateData as IGenerateLogButtonProps}
+                        onDelete={() =>
+                          handleDeletePipelineTask(GenerateType.Raptor)
+                        }
+                      ></RaptorFormFields>
+                    </fieldset>
                   </MainContainer>
                 </div>
 
-                <div className="p-5 text-right items-center flex justify-end gap-3 w-[768px]">
-                  <Button
-                    type="reset"
-                    variant="transparent"
-                    onClick={() => {
-                      form.reset();
-                    }}
-                  >
-                    {t('knowledgeConfiguration.cancel')}
-                  </Button>
+                {!isReadonly && (
+                  <div className="p-5 text-right items-center flex justify-end gap-3 w-[768px]">
+                    <Button
+                      type="reset"
+                      variant="transparent"
+                      onClick={() => {
+                        form.reset();
+                      }}
+                    >
+                      {t('knowledgeConfiguration.cancel')}
+                    </Button>
 
-                  <SavingButton />
-                </div>
+                    <SavingButton />
+                  </div>
+                )}
               </form>
             </Form>
           </DataSetContext.Provider>

@@ -1,4 +1,4 @@
-import { IRenameTag } from '@/interfaces/database/dataset';
+import { IKnowledgeAclItem, IRenameTag } from '@/interfaces/database/dataset';
 import {
   IFetchDocumentListRequestBody,
   IFetchKnowledgeListRequestParams,
@@ -259,6 +259,21 @@ export const listDataset = (params?: IFetchKnowledgeListRequestParams) =>
 
 export const updateKb = (datasetId: string, data: Record<string, any>) =>
   request.put(api.updateKb(datasetId), { data });
+
+export const listKbCategories = () => request.get(api.kbCategories);
+
+export const listKbShareOptions = (params: {
+  type: string;
+  keyword?: string;
+  page?: number;
+  page_size?: number;
+}) => request.get(api.kbShareOptions, { params });
+
+export const getKbAcl = (datasetId: string) =>
+  request.get(api.kbAcl(datasetId));
+
+export const updateKbAcl = (datasetId: string, items: IKnowledgeAclItem[]) =>
+  request.put(api.kbAcl(datasetId), { data: { items } });
 
 export const runIndex = (datasetId: string, indexType: string) =>
   request.post(api.runIndex(datasetId, indexType));

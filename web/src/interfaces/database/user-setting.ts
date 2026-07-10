@@ -15,6 +15,7 @@ export interface IUserInfo {
   login_channel: string;
   nickname: string;
   password: string;
+  ruoyiRoles?: string[];
   status: string;
   timezone: string;
   update_date: string;

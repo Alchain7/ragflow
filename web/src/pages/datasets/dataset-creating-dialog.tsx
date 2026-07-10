@@ -1,4 +1,5 @@
 import { DataFlowSelect } from '@/components/data-pipeline-select';
+import { KnowledgeCategorySelect } from '@/components/knowledge-category-select';
 import { ButtonLoading } from '@/components/ui/button';
 import {
   Dialog,
@@ -56,6 +57,7 @@ export function InputForm({ onOk }: IModalProps<any>) {
           message: t('knowledgeConfiguration.embeddingModelPlaceholder'),
         })
         .trim(),
+      category: z.string().optional(),
       [ChunkMethodName]: z.string().optional(),
       pipeline_id: z.string().optional(),
     })
@@ -88,6 +90,7 @@ export function InputForm({ onOk }: IModalProps<any>) {
       parseType: ParseType.BuiltIn,
       [ChunkMethodName]: '',
       embedding_model: defaultModelDictionary?.embd_id,
+      category: '',
     },
   });
 
@@ -140,6 +143,7 @@ export function InputForm({ onOk }: IModalProps<any>) {
           )}
         />
 
+        <KnowledgeCategorySelect />
         <EmbeddingModelItem line={2} isEdit={false} />
         <ParseTypeItem />
         {parseType === ParseType.BuiltIn && (

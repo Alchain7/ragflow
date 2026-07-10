@@ -1,6 +1,7 @@
 import { HomeCard } from '@/components/home-card';
 import { MoreButton } from '@/components/more-button';
 import { SharedBadge } from '@/components/shared-badge';
+import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { useNavigatePage } from '@/hooks/logic-hooks/navigate-hooks';
 import { IDataset } from '@/interfaces/database/dataset';
@@ -26,14 +27,23 @@ export function DatasetCard({
         description: `${dataset.document_count} ${t('knowledgeDetails.files')}`,
       }}
       moreDropdown={
-        <DatasetDropdown
-          showDatasetRenameModal={showDatasetRenameModal}
-          dataset={dataset}
-        >
-          <MoreButton></MoreButton>
-        </DatasetDropdown>
+        dataset.readonly ? null : (
+          <DatasetDropdown
+            showDatasetRenameModal={showDatasetRenameModal}
+            dataset={dataset}
+          >
+            <MoreButton></MoreButton>
+          </DatasetDropdown>
+        )
       }
       sharedBadge={<SharedBadge>{dataset.nickname}</SharedBadge>}
+      extra={
+        dataset.category_label ? (
+          <Badge variant="secondary" className="w-fit">
+            {dataset.category_label}
+          </Badge>
+        ) : null
+      }
       onClick={navigateToDataset(dataset.id)}
     />
   );

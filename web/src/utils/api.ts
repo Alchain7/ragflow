@@ -109,6 +109,9 @@ export default {
   updateKb: (datasetId: string) => `${restAPIv1}/datasets/${datasetId}`,
   rmKb: `${restAPIv1}/datasets`,
   getKbDetail: (datasetId: string) => `${restAPIv1}/datasets/${datasetId}`,
+  kbCategories: `${restAPIv1}/datasets/categories`,
+  kbShareOptions: `${restAPIv1}/datasets/share/options`,
+  kbAcl: (datasetId: string) => `${restAPIv1}/datasets/${datasetId}/acl`,
   getKnowledgeGraph: (knowledgeId: string) =>
     `${restAPIv1}/datasets/${knowledgeId}/graph`,
   knowledgeGraph: (datasetId: string) =>
@@ -186,6 +189,7 @@ export default {
   // chat
   createChat: `${restAPIv1}/chats`,
   listChats: `${restAPIv1}/chats`,
+  chatConfig: `${restAPIv1}/chats/config`,
   getChat: (chatId: string) => `${restAPIv1}/chats/${chatId}`,
   updateChat: (chatId: string) => `${restAPIv1}/chats/${chatId}`,
   patchChat: (chatId: string) => `${restAPIv1}/chats/${chatId}`,

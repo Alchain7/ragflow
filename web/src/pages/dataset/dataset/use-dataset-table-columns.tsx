@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router';
 import { MetadataType } from '../components/metedata/constant';
 import { ShowManageMetadataModalProps } from '../components/metedata/interface';
+import { useKnowledgeBaseContext } from '../contexts/knowledge-base-context';
 import { DatasetActionCell } from './dataset-action-cell';
 import { ParseDropdownButton, ParsingStatusCell } from './parsing-status-cell';
 import { UseChangeDocumentParserShowType } from './use-change-document-parser';
@@ -42,12 +43,15 @@ export function useDatasetTableColumns({
   const { navigateToChunkParsedResult } = useNavigatePage();
   const { setDocumentStatus } = useSetDocumentStatus();
   const { id: datasetId } = useParams();
+  const { knowledgeBase } = useKnowledgeBaseContext();
+  const readonly = !!knowledgeBase?.readonly;
 
   const columns: ColumnDef<IDocumentInfo>[] = [
     {
       id: 'select',
       header: ({ table }) => (
         <Checkbox
+          disabled={readonly}
           checked={
             table.getIsAllPageRowsSelected() ||
             (table.getIsSomePageRowsSelected() && 'indeterminate')
@@ -58,6 +62,7 @@ export function useDatasetTableColumns({
       ),
       cell: ({ row }) => (
         <Checkbox
+          disabled={readonly}
           checked={row.getIsSelected()}
           onCheckedChange={(value) => row.toggleSelected(!!value)}
           aria-label="Select row"
@@ -169,6 +174,7 @@ export function useDatasetTableColumns({
         const id = row.original.id;
         return (
           <Switch
+            disabled={readonly}
             checked={row.getValue('status') === '1'}
             onCheckedChange={(e) => {
               setDocumentStatus({
@@ -197,6 +203,7 @@ export function useDatasetTableColumns({
           <Button
             variant="static"
             size="auto"
+            disabled={readonly}
             onClick={() => {
               showManageMetadataModal({
                 // metadata: util.JSONToMetaDataTableData(
@@ -239,7 +246,9 @@ export function useDatasetTableColumns({
       header: t('Parse'),
       // meta: { cellClassName: 'min-w-[20vw]' },
       cell: ({ row }) => {
-        return (
+        return readonly ? (
+          <span className="text-text-secondary">{row.original.run}</span>
+        ) : (
           <ParseDropdownButton
             record={row.original}
             showChangeParserModal={showChangeParserModal}
@@ -251,6 +260,9 @@ export function useDatasetTableColumns({
       id: 'run-status',
       header: '',
       cell: ({ row }) => {
+        if (readonly) {
+          return null;
+        }
         return (
           <ParsingStatusCell
             record={row.original}

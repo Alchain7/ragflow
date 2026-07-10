@@ -173,9 +173,10 @@ RUN --mount=type=cache,id=ragflow_uv,target=/root/.cache/uv,sharing=locked \
     # DEFAULT_HEALTH_CHECK_STALENESS_MULTIPLIER, 1.88.0 wheel pulled via
     # some proxies missing RedisPipelineLpopOperation) — always re-fetching
     # the locked version avoids serving a half-broken cached copy.
-    uv sync --python 3.13 --frozen --refresh-package litellm && \
     # Ensure pip is available in the venv for runtime package installation (fixes #12651)
-    .venv/bin/python3 -m ensurepip --upgrade
+    uv sync --python 3.13 --frozen --refresh-package litellm && \
+    .venv/bin/python3 -m ensurepip --upgrade && \
+    .venv/bin/python3 -m pip install --force-reinstall --no-deps --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple litellm==1.82.5
 
 # Install frontend dependencies — depends only on package manifests so
 # web source / docs changes don't invalidate this layer.

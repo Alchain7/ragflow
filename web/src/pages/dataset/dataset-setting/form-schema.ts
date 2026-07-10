@@ -9,6 +9,7 @@ export const formSchema = z
       message: 'Username must be at least 2 characters.',
     }),
     description: z.string().optional(),
+    category: z.string().optional(),
     // avatar: z.instanceof(File),
     avatar: z.any().nullish(),
     permission: z.string().optional(),

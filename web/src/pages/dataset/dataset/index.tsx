@@ -58,6 +58,7 @@ export default function Dataset() {
   } = useFetchDocumentList();
 
   const { data: dataSetData } = useFetchKnowledgeBaseConfiguration();
+  const readonly = !!dataSetData.readonly;
 
   const { filters, onOpenChange, filterGroup } = useSelectDatasetFilters();
 
@@ -164,7 +165,9 @@ export default function Dataset() {
               </p>
             </div>
           }
-          preChildren={<Generate disabled={!(dataSetData.chunk_count > 0)} />}
+          preChildren={
+            <Generate disabled={readonly || !(dataSetData.chunk_count > 0)} />
+          }
           // preChildren={
           //   <Button
           //     variant={'ghost'}
@@ -197,26 +200,28 @@ export default function Dataset() {
           //   </Button>
           // }
         >
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="default">
-                <LucidePlus />
-                {t('knowledgeDetails.addFile')}
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent className="w-auto min-w-40" align="end">
-              <DropdownMenuItem onClick={showDocumentUploadModal}>
-                {t('fileManager.uploadFile')}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={showCreateModal}>
-                {t('knowledgeDetails.emptyFiles')}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {!readonly && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="default">
+                  <LucidePlus />
+                  {t('knowledgeDetails.addFile')}
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent className="w-auto min-w-40" align="end">
+                <DropdownMenuItem onClick={showDocumentUploadModal}>
+                  {t('fileManager.uploadFile')}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={showCreateModal}>
+                  {t('knowledgeDetails.emptyFiles')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </ListFilterBar>
 
-        {rowSelectionIsEmpty || (
+        {readonly || rowSelectionIsEmpty || (
           <BulkOperateBar
             className="!mt-2.5 !-mb-2.5"
             list={updatedList as BulkOperateItemType[]}
@@ -236,7 +241,7 @@ export default function Dataset() {
           loading={loading}
         />
 
-        {documentUploadVisible && (
+        {!readonly && documentUploadVisible && (
           <FileUploadDialog
             hideModal={hideDocumentUploadModal}
             onOk={onDocumentUploadOk}
@@ -245,7 +250,7 @@ export default function Dataset() {
             isTableParser={knowledgeBase?.chunk_method === 'table'}
           ></FileUploadDialog>
         )}
-        {createVisible && (
+        {!readonly && createVisible && (
           <RenameDialog
             hideModal={hideCreateModal}
             onOk={onCreateOk}
@@ -285,7 +290,7 @@ export default function Dataset() {
             otherData={metadataConfig.record}
           />
         )}
-        {reparseDialogVisible && (
+        {!readonly && reparseDialogVisible && (
           <ReparseDialog
             hidden={
               chunkNum === 0 && !knowledgeBase?.parser_config?.enable_metadata

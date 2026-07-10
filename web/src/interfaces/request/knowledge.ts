@@ -1,3 +1,5 @@
+import type { KnowledgeAclTargetType } from '@/interfaces/database/dataset';
+
 export interface ITestRetrievalRequestBody {
   question: string;
   similarity_threshold: number;
@@ -27,10 +29,17 @@ export interface IFetchKnowledgeListRequestParams {
   id?: string;
   page?: number;
   page_size?: number;
+  department_id?: string;
+  acl_target_type?: KnowledgeAclTargetType;
+  acl_target_id?: string;
   ext?: {
     keywords?: string;
     owner_ids?: string[];
     parser_id?: string;
+    category?: string;
+    department_id?: string;
+    acl_target_type?: KnowledgeAclTargetType;
+    acl_target_id?: string;
   };
 }
 

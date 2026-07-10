@@ -5,22 +5,30 @@ import { ResponsePostType } from '@/interfaces/database/base';
 import {
   IDataset,
   IDatasetListResult,
+  IKnowledgeAclItem,
+  IKnowledgeCategory,
   IKnowledgeGraph,
+  IKnowledgeShareOption,
   INextTestingResult,
   IRenameTag,
   ITestingResult,
+  KnowledgeAclTargetType,
 } from '@/interfaces/database/dataset';
 import { ITestRetrievalRequestBody } from '@/interfaces/request/knowledge';
 import i18n from '@/locales/config';
 import kbService, {
   deleteKnowledgeGraph,
+  getKbAcl,
   getKbDetail,
   getKnowledgeGraph,
   listDataset,
+  listKbCategories,
+  listKbShareOptions,
   listTag,
   removeTag,
   renameTag,
   updateKb,
+  updateKbAcl,
 } from '@/services/knowledge-service';
 import {
   useIsMutating,
@@ -51,6 +59,10 @@ export const enum KnowledgeApiAction {
   FetchMetadataKeys = 'fetchMetadataKeys',
   FetchKnowledgeList = 'fetchKnowledgeList',
   RemoveKnowledgeGraph = 'removeKnowledgeGraph',
+  FetchKnowledgeCategories = 'fetchKnowledgeCategories',
+  FetchKnowledgeAcl = 'fetchKnowledgeAcl',
+  FetchKnowledgeShareOptions = 'fetchKnowledgeShareOptions',
+  SaveKnowledgeAcl = 'saveKnowledgeAcl',
 }
 
 export const useKnowledgeBaseId = (): string => {
@@ -152,6 +164,7 @@ export const useFetchNextKnowledgeListByPage = () => {
         ext: {
           keywords: debouncedSearchString,
           owner_ids: filterValue.owner as string[],
+          category: (filterValue.category as string[])?.[0],
         },
       });
 
@@ -177,6 +190,82 @@ export const useFetchNextKnowledgeListByPage = () => {
     filterValue,
     handleFilterSubmit,
   };
+};
+
+export const useFetchKnowledgeCategories = () => {
+  const { data, isFetching: loading } = useQuery<IKnowledgeCategory[]>({
+    queryKey: [KnowledgeApiAction.FetchKnowledgeCategories],
+    initialData: [],
+    queryFn: async () => {
+      const { data } = await listKbCategories();
+      return data?.data ?? [];
+    },
+  });
+
+  return { data, loading };
+};
+
+export const useFetchKnowledgeAcl = (datasetId?: string, enabled = true) => {
+  const knowledgeBaseId = useKnowledgeBaseId();
+  const kbId = datasetId || knowledgeBaseId;
+  const { data, isFetching: loading } = useQuery<IKnowledgeAclItem[]>({
+    queryKey: [KnowledgeApiAction.FetchKnowledgeAcl, kbId],
+    initialData: [],
+    enabled: !!kbId && enabled,
+    queryFn: async () => {
+      const { data } = await getKbAcl(kbId);
+      return data?.data ?? [];
+    },
+  });
+
+  return { data, loading };
+};
+
+export const useFetchKnowledgeShareOptions = (
+  type: KnowledgeAclTargetType,
+  keyword: string,
+) => {
+  const { data, isFetching: loading } = useQuery<{
+    items: IKnowledgeShareOption[];
+    total: number;
+  }>({
+    queryKey: [KnowledgeApiAction.FetchKnowledgeShareOptions, type, keyword],
+    initialData: { items: [], total: 0 },
+    enabled: !!type,
+    queryFn: async () => {
+      const { data } = await listKbShareOptions({
+        type,
+        keyword,
+        page: 1,
+        page_size: 30,
+      });
+      return data?.data ?? { items: [], total: 0 };
+    },
+  });
+
+  return { data, loading };
+};
+
+export const useSaveKnowledgeAcl = (datasetId?: string) => {
+  const knowledgeBaseId = useKnowledgeBaseId();
+  const kbId = datasetId || knowledgeBaseId;
+  const queryClient = useQueryClient();
+
+  const { mutateAsync, isPending: loading } = useMutation({
+    mutationKey: [KnowledgeApiAction.SaveKnowledgeAcl, kbId],
+    mutationFn: async (items: IKnowledgeAclItem[]) => {
+      const { data = {} } = await updateKbAcl(kbId, items);
+      if (data.code === 0) {
+        message.success(i18n.t(`message.updated`));
+        queryClient.invalidateQueries({
+          queryKey: [KnowledgeApiAction.FetchKnowledgeAcl, kbId],
+        });
+      }
+      return data;
+    },
+  });
+
+  return { saveKnowledgeAcl: mutateAsync, loading };
 };
 
 export const useCreateKnowledge = () => {

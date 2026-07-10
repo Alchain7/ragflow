@@ -53,6 +53,7 @@ export const useFetchKnowledgeConfigurationOnMount = (
     const formValues = {
       ...pick({ ...knowledgeDetails, parser_config: parser_config }, [
         'description',
+        'category',
         'name',
         'permission',
         'language',

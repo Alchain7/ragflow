@@ -163,13 +163,15 @@ async def _login_with_ruoyi(json_body, identity):
     user.update_date = datetime_format(datetime.now())
     user.save()
 
+    ragflow_auth = user.get_id()
     data = user.to_safe_dict(for_self=True)
-    data["access_token"] = token_info["access_token"]
+    data["access_token"] = ragflow_auth
+    data["ruoyi_access_token"] = token_info["access_token"]
     if token_info.get("expires_in") is not None:
-        data["expires_in"] = token_info.get("expires_in")
+        data["ruoyi_expires_in"] = token_info.get("expires_in")
 
     logging.info("RuoYi login successful: ruoyi_user_id=%s, ragflow_user_id=%s", user.ruoyi_user_id, user.id)
-    return await construct_response(data=data, auth=f"Bearer {token_info['access_token']}", message="Welcome back!")
+    return await construct_response(data=data, auth=ragflow_auth, message="Welcome back!")
 
 
 @manager.route("/auth/login", methods=["POST"])  # noqa: F821

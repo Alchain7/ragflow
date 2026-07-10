@@ -78,7 +78,6 @@ export function normalizePromptConfigForDatasetIds(
       hasKnowledgeParameter(nextConfig.parameters);
     nextConfig.parameters = withoutKnowledgeParameter(nextConfig.parameters);
     nextConfig.empty_response = '';
-    nextConfig.quote = false;
     nextConfig.use_kg = false;
     nextConfig.toc_enhance = false;
 
@@ -93,7 +92,6 @@ export function normalizePromptConfigForDatasetIds(
     nextConfig.system = ragSystemPrompt;
   }
   nextConfig.parameters = withKnowledgeParameter(nextConfig.parameters);
-  nextConfig.quote = true;
 
   return nextConfig;
 }

@@ -1,5 +1,9 @@
 import { MessageType } from '@/constants/chat';
 import { IAttachment } from '@/hooks/use-send-message';
+import type {
+  ChatConfigRole,
+  ChatConfigSource,
+} from '@/utils/chat-config-scope';
 
 export interface IDocumentDownloadInfo {
   doc_id: string;
@@ -77,6 +81,19 @@ export interface IDialog {
   top_n: number;
   rerank_id?: string;
   meta_data_filter: MetaDataFilter;
+  chat_config_source?: ChatConfigSource;
+  chat_config_role?: ChatConfigRole;
+  can_write_chat_config_platform?: boolean;
+  can_write_chat_config_personal?: boolean;
+}
+
+export interface IChatConfigResponse {
+  scope: ChatConfigSource | 'effective';
+  source: ChatConfigSource;
+  role: ChatConfigRole;
+  can_write_platform: boolean;
+  can_write_personal: boolean;
+  config: Partial<IDialog>;
 }
 
 interface MetaDataFilter {

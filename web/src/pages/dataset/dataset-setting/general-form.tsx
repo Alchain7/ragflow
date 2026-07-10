@@ -1,4 +1,5 @@
 import { AvatarUpload } from '@/components/avatar-upload';
+import { KnowledgeCategorySelect } from '@/components/knowledge-category-select';
 import { SelectWithSearch } from '@/components/originui/select-with-search';
 import PageRankFormField from '@/components/page-rank-form-field';
 import { RAGFlowFormItem } from '@/components/ragflow-form';
@@ -14,13 +15,17 @@ import { LanguageTranslationMap } from '@/constants/common';
 import { useMemo } from 'react';
 import { useFormContext } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
+import { useKnowledgeBaseContext } from '../contexts/knowledge-base-context';
 import { TagItems } from './components/tag-item';
 import { EmbeddingModelItem } from './configuration/common-item';
+import { KnowledgeSharePanel } from './knowledge-share-panel';
 import { PermissionFormField } from './permission-form-field';
 
 export function GeneralForm() {
   const form = useFormContext();
   const { t } = useTranslation();
+  const { knowledgeBase } = useKnowledgeBaseContext();
+  const readonly = !!knowledgeBase?.readonly;
 
   const languageOptions = useMemo(() => {
     return Object.keys(LanguageTranslationMap).map((x) => ({
@@ -123,9 +128,11 @@ export function GeneralForm() {
           );
         }}
       />
+      <KnowledgeCategorySelect horizontal disabled={readonly} />
       <PermissionFormField></PermissionFormField>
       <EmbeddingModelItem isEdit={true}></EmbeddingModelItem>
       <PageRankFormField></PageRankFormField>
+      {!readonly && <KnowledgeSharePanel />}
 
       <TagItems></TagItems>
     </>
