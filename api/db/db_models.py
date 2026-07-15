@@ -954,6 +954,25 @@ class KnowledgebaseAclDocument(DataBaseModel):
         )
 
 
+class KnowledgebaseNormalRoleSync(DataBaseModel):
+    """Tracks the platform-compatible index exposed to normal-role users."""
+
+    id = CharField(max_length=32, primary_key=True)
+    source_kb_id = CharField(max_length=32, null=False, unique=True, index=True)
+    compatible_kb_id = CharField(max_length=32, null=True, index=True)
+    embd_id = CharField(max_length=128, null=False, default="", index=True)
+    parser_id = CharField(max_length=32, null=False, default=ParserType.NAIVE.value, index=True)
+    parser_config = JSONField(null=False, default=dict)
+    source_version = CharField(max_length=64, null=False, default="", index=True)
+    status = CharField(max_length=16, null=False, default="pending", index=True)
+    shared_with_normal_role = BooleanField(default=False, index=True)
+    error = TextField(null=True)
+    created_by = CharField(max_length=32, null=False, index=True)
+
+    class Meta:
+        db_table = "knowledgebase_normal_role_sync"
+
+
 class Document(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     thumbnail = TextField(null=True, help_text="thumbnail base64 string")

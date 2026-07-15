@@ -518,15 +518,67 @@ def get_dataset_acl(tenant_id, dataset_id):
 async def update_dataset_acl(tenant_id, dataset_id):
     req = await request.get_json() or {}
     items = req if isinstance(req, list) else req.get("items", [])
+    normal_role_sync = None if isinstance(req, list) else req.get("normal_role_sync")
     if not isinstance(items, list):
         return get_error_argument_result("items must be a list")
+    if normal_role_sync is not None and not isinstance(normal_role_sync, dict):
+        return get_error_argument_result("normal_role_sync must be an object")
     try:
-        success, result = dataset_api_service.update_dataset_acl(dataset_id, tenant_id, items)
+        success, result = dataset_api_service.update_dataset_acl(dataset_id, tenant_id, items, normal_role_sync)
         if success:
             return get_result(data=result)
         return get_error_data_result(message=result)
     except ValueError as e:
         return get_error_argument_result(str(e))
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/normal-role-sync/preview", methods=["POST"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def preview_normal_role_sync(tenant_id, dataset_id):
+    req = await request.get_json() or {}
+    items = req.get("items", [])
+    if not isinstance(items, list):
+        return get_error_argument_result("items must be a list")
+    try:
+        success, result = dataset_api_service.preview_normal_role_sync(dataset_id, tenant_id, items)
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/normal-role-sync", methods=["GET"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+def get_normal_role_sync_status(tenant_id, dataset_id):
+    try:
+        success, result = dataset_api_service.get_normal_role_sync_status(dataset_id, tenant_id)
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/normal-role-sync", methods=["POST"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def start_normal_role_sync(tenant_id, dataset_id):
+    config = await request.get_json() or {}
+    if not isinstance(config, dict):
+        return get_error_argument_result("normal role sync config must be an object")
+    try:
+        success, result = dataset_api_service.start_normal_role_sync(dataset_id, tenant_id, config)
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
     except Exception as e:
         logging.exception(e)
         return get_error_data_result(message="Internal server error")

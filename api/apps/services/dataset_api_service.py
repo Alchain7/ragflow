@@ -29,6 +29,7 @@ from api.db.services.document_service import DocumentService, queue_raptor_o_gra
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+from api.db.services.knowledgebase_normal_role_sync_service import KnowledgebaseNormalRoleSyncService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.connector_service import Connector2KbService
 from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, TaskService
@@ -95,6 +96,8 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
         data["source_type"] = "shared"
         data["source_label"] = f"{shared_by_name}分享"
         data["shared_by"] = {"id": owner_id, "name": shared_by_name}
+    if not KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(data):
+        data["normal_role_sync"] = KnowledgebaseNormalRoleSyncService.refresh_status(data.get("id") or "")
     return data
 
 
@@ -594,6 +597,10 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
         )
     except ValueError as exc:
         return False, str(exc)
+    compatibility_kbs = [kb for kb in kbs if KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(kb)]
+    if compatibility_kbs:
+        kbs = [kb for kb in kbs if not KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(kb)]
+        total = max(0, total - len(compatibility_kbs))
     categories = list_knowledgebase_categories(ruoyi_token)
     category_labels = {item["value"]: item["label"] for item in categories}
     users = UserService.get_by_ids([m["tenant_id"] for m in kbs])
@@ -766,10 +773,69 @@ def get_dataset_acl(dataset_id: str, tenant_id: str):
     return True, KnowledgebaseAclService.list_by_kb_id(dataset_id)
 
 
-def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict]):
+def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict], normal_role_sync: dict | None = None):
     if not _can_manage_dataset_acl(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
-    return True, KnowledgebaseAclService.replace_by_kb_id(dataset_id, items or [], tenant_id)
+    ok, user = UserService.get_by_id(tenant_id)
+    source_exists, _ = KnowledgebaseService.get_by_id(dataset_id)
+    precheck = None
+    if source_exists and ok and user:
+        try:
+            precheck = KnowledgebaseNormalRoleSyncService.preview(dataset_id, user, items or [])
+        except ValueError as exc:
+            return False, str(exc)
+        if precheck["requires_confirmation"] and not normal_role_sync:
+            return False, {
+                "code": "NORMAL_ROLE_COMPAT_SYNC_REQUIRED",
+                "precheck": precheck,
+            }
+    saved_items = KnowledgebaseAclService.replace_by_kb_id(dataset_id, items or [], tenant_id)
+    if precheck:
+        try:
+            KnowledgebaseNormalRoleSyncService.set_shared_with_normal_role(
+                dataset_id,
+                user,
+                precheck["contains_normal_role"],
+            )
+        except ValueError as exc:
+            return False, str(exc)
+    if precheck and precheck["sync_required"] and normal_role_sync:
+        try:
+            status = KnowledgebaseNormalRoleSyncService.start_sync(dataset_id, user, normal_role_sync)
+        except ValueError as exc:
+            return False, str(exc)
+        return True, {"items": saved_items, "normal_role_sync": status}
+    return True, saved_items
+
+
+def preview_normal_role_sync(dataset_id: str, tenant_id: str, items: list[dict]):
+    if not _can_manage_dataset_acl(dataset_id, tenant_id):
+        return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    ok, user = UserService.get_by_id(tenant_id)
+    if not ok or not user:
+        return False, "Current user was not found"
+    try:
+        return True, KnowledgebaseNormalRoleSyncService.preview(dataset_id, user, items or [])
+    except ValueError as exc:
+        return False, str(exc)
+
+
+def get_normal_role_sync_status(dataset_id: str, tenant_id: str):
+    if not _can_manage_dataset_acl(dataset_id, tenant_id):
+        return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    return True, KnowledgebaseNormalRoleSyncService.refresh_status(dataset_id)
+
+
+def start_normal_role_sync(dataset_id: str, tenant_id: str, config: dict | None = None):
+    if not _can_manage_dataset_acl(dataset_id, tenant_id):
+        return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    ok, user = UserService.get_by_id(tenant_id)
+    if not ok or not user:
+        return False, "Current user was not found"
+    try:
+        return True, KnowledgebaseNormalRoleSyncService.start_sync(dataset_id, user, config or {})
+    except ValueError as exc:
+        return False, str(exc)
 
 
 async def get_knowledge_graph(dataset_id: str, tenant_id: str):
@@ -1649,7 +1715,7 @@ async def search_datasets(tenant_id: str, req: dict):
     :param req: search request containing dataset_ids and other params
     :return: (success, result) or (success, error_message)
     """
-    from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type, split_model_name
+    from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type
     from api.db.services.doc_metadata_service import DocMetadataService
     from api.db.services.llm_service import LLMBundle
     from api.db.services.search_service import SearchService
@@ -1700,14 +1766,33 @@ async def search_datasets(tenant_id: str, req: dict):
         if not kbs:
             return False, "NO_ACCESSIBLE_DATASET"
 
-    # All datasets must use the same embedding model
-    embd_nms = list(set([split_model_name(kb.embd_id)[0] for kb in kbs]))
-    if len(embd_nms) != 1:
-        return False, "Datasets use different embedding models."
+    source_kb_ids = list(kb_ids)
+    user_ok, user = UserService.get_by_id(tenant_id)
+    if not user_ok or not user:
+        # Keep service-level retrieval usable for legacy callers that do not load a User.
+        from types import SimpleNamespace
+
+        user = SimpleNamespace(id=tenant_id, ruoyi_roles=["admin"], is_superuser=False)
+    effective = KnowledgebaseNormalRoleSyncService.resolve_effective_dataset_ids(source_kb_ids, user)
+    kb_ids = effective["dataset_ids"]
+    if not kb_ids:
+        return False, "NO_USABLE_DATASET"
+    kbs = list(KnowledgebaseService.get_by_ids(kb_ids))
+    if len(kbs) != len(kb_ids):
+        return False, "NO_USABLE_DATASET"
 
     if doc_ids is not None and not isinstance(doc_ids, list):
         return False, "`doc_ids` should be a list"
-    local_doc_ids = _get_acl_doc_ids(kb_ids, tenant_id, doc_ids)
+    source_doc_ids = _get_acl_doc_ids(source_kb_ids, tenant_id, doc_ids)
+    has_compatible_mapping = any(
+        source_kb_id != effective_kb_id
+        for source_kb_id, effective_kb_id in effective["mapping"].items()
+    )
+    local_doc_ids = (
+        KnowledgebaseNormalRoleSyncService.map_document_ids(source_doc_ids, effective["mapping"])
+        if has_compatible_mapping
+        else source_doc_ids
+    )
 
     meta_data_filter = {}
     search_id = req.get("search_id", "")
@@ -1757,9 +1842,8 @@ async def search_datasets(tenant_id: str, req: dict):
             chat_mdl,
             local_doc_ids,
             kb_ids=kb_ids,
-            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(kb_ids, doc_ids=_get_acl_doc_ids(kb_ids, tenant_id)),
+            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(kb_ids, doc_ids=local_doc_ids),
         )
-        local_doc_ids = _get_acl_doc_ids(kb_ids, tenant_id, local_doc_ids)
 
     tenant_ids = list(dict.fromkeys([kb.tenant_id for kb in kbs if kb.tenant_id]))
     if not tenant_ids:
@@ -1769,12 +1853,6 @@ async def search_datasets(tenant_id: str, req: dict):
     _question = question
     if langs:
         _question = await cross_languages(kb.tenant_id, None, _question, langs)
-    if kb.embd_id:
-        embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(kb.tenant_id, LLMType.EMBEDDING, kb.embd_id)
-    else:
-        embd_owner_tenant_id = kb.tenant_id
-        embd_model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.EMBEDDING)
-    embd_mdl = LLMBundle(embd_owner_tenant_id, embd_model_config)
 
     rerank_mdl = None
     rerank_id = search_config.get("rerank_id") or req.get("rerank_id")
@@ -1788,30 +1866,86 @@ async def search_datasets(tenant_id: str, req: dict):
         _question += await keyword_extraction(chat_mdl, _question)
 
     labels = label_question(_question, kbs)
-    ranks = await settings.retriever.retrieval(
-        _question,
-        embd_mdl,
-        tenant_ids,
-        kb_ids,
-        page,
-        size,
-        similarity_threshold,
-        vector_similarity_weight,
-        doc_ids=local_doc_ids,
-        top=top,
-        rerank_mdl=rerank_mdl,
-        rank_feature=labels,
-        trace_id=search_id,
-    )
+    embedding_groups: dict[str, list[tuple[str, object]]] = {}
+    for index, group_kb in enumerate(kbs):
+        group_dataset_id = getattr(group_kb, "id", "") or (
+            kb_ids[index] if index < len(kb_ids) else ""
+        )
+        if not group_dataset_id:
+            continue
+        group_key = group_kb.embd_id or f"__tenant_default__:{group_kb.tenant_id}"
+        embedding_groups.setdefault(group_key, []).append((group_dataset_id, group_kb))
 
-    if use_kg:
+    if not embedding_groups:
+        return False, "Datasets not found!"
+
+    all_chunks, all_doc_aggs = [], []
+    first_embedding_model = None
+    for group_entries in embedding_groups.values():
+        group_dataset_ids = [item[0] for item in group_entries]
+        group_kbs = [item[1] for item in group_entries]
+        group_kb = group_kbs[0]
+        group_tenant_ids = list(dict.fromkeys(item.tenant_id for item in group_kbs if item.tenant_id))
+        if group_kb.embd_id:
+            embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(
+                group_kb.tenant_id,
+                LLMType.EMBEDDING,
+                group_kb.embd_id,
+            )
+        else:
+            embd_owner_tenant_id = group_kb.tenant_id
+            embd_model_config = get_tenant_default_model_by_type(group_kb.tenant_id, LLMType.EMBEDDING)
+        embd_mdl = LLMBundle(embd_owner_tenant_id, embd_model_config)
+        if first_embedding_model is None:
+            first_embedding_model = embd_mdl
+        group_ranks = await settings.retriever.retrieval(
+            _question,
+            embd_mdl,
+            group_tenant_ids,
+            group_dataset_ids,
+            page,
+            max(size, min(top, size * 3)),
+            similarity_threshold,
+            vector_similarity_weight,
+            doc_ids=local_doc_ids,
+            top=top,
+            rerank_mdl=rerank_mdl,
+            rank_feature=labels,
+            trace_id=search_id,
+        )
+        chunks = group_ranks.get("chunks") or []
+        if len(embedding_groups) > 1 and rerank_mdl is None:
+            scores = [float(chunk.get("similarity", 0) or 0) for chunk in chunks]
+            if scores and max(scores) > min(scores):
+                minimum, maximum = min(scores), max(scores)
+                for chunk in chunks:
+                    chunk["similarity"] = (float(chunk.get("similarity", 0) or 0) - minimum) / (maximum - minimum)
+            elif scores:
+                for chunk in chunks:
+                    chunk["similarity"] = 1.0
+        all_chunks.extend(chunks)
+        all_doc_aggs.extend(group_ranks.get("doc_aggs") or [])
+
+    deduped_chunks = {str(chunk.get("id") or chunk.get("chunk_id") or index): chunk for index, chunk in enumerate(all_chunks)}
+    ranks = {
+        "chunks": sorted(
+            deduped_chunks.values(),
+            key=lambda chunk: float(chunk.get("similarity", 0) or 0),
+            reverse=True,
+        ),
+        "doc_aggs": all_doc_aggs,
+    }
+
+    if use_kg and len(embedding_groups) == 1 and first_embedding_model is not None:
         try:
             default_chat_model_config = get_tenant_default_model_by_type(tenant_id, LLMType.CHAT)
-            ck = await settings.kg_retriever.retrieval(_question, tenant_ids, kb_ids, embd_mdl, LLMBundle(kb.tenant_id, default_chat_model_config))
+            ck = await settings.kg_retriever.retrieval(_question, tenant_ids, kb_ids, first_embedding_model, LLMBundle(kb.tenant_id, default_chat_model_config))
             if ck["content_with_weight"]:
                 ranks["chunks"].insert(0, ck)
         except Exception:
             logging.warning("search_datasets KG retrieval failed: datasets=%s tenant=%s", kb_ids, tenant_id, exc_info=True)
+    elif use_kg:
+        logging.info("Skipping knowledge graph retrieval for mixed embedding groups: datasets=%s", kb_ids)
     ranks["chunks"] = settings.retriever.retrieval_by_children(ranks["chunks"], tenant_ids)
     ranks["total"] = len(ranks["chunks"])
 
@@ -1819,10 +1953,15 @@ async def search_datasets(tenant_id: str, req: dict):
         c.pop("vector", None)
     ranks["labels"] = labels
     ranks = _normalize_search_result(ranks, kbs, size)
+    ranks["validation"] = {
+        "mixed_embedding": len(embedding_groups) > 1,
+        "rerank_configured": rerank_mdl is not None,
+        "unavailable_dataset_ids": effective["unavailable"],
+    }
     if req.get("debug"):
         ranks["access"] = {
             "requested_dataset_ids": requested_kb_ids,
-            "accessible_dataset_ids": kb_ids,
+            "accessible_dataset_ids": source_kb_ids,
             "filtered_dataset_ids": filtered_kb_ids,
             "mode": "intersection",
         }

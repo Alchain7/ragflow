@@ -28,8 +28,10 @@ ACL_TARGET_USER = "user"
 ACL_TARGET_ROLE = "role"
 ACL_TARGET_DEPT = "dept"
 ACL_ACCESS_VIEWER = "viewer"
+ACL_ACCESS_EDITOR = "editor"
 NO_DOCUMENT_MATCH_SENTINEL = "-999"
 VALID_ACL_TARGET_TYPES = {ACL_TARGET_USER, ACL_TARGET_ROLE, ACL_TARGET_DEPT}
+VALID_ACL_ACCESS_LEVELS = {ACL_ACCESS_VIEWER, ACL_ACCESS_EDITOR}
 
 
 @dataclass(frozen=True)
@@ -156,7 +158,7 @@ class KnowledgebaseAclService(CommonService):
         if subject_filter is None:
             return None
         return cls.model.select(cls.model.kb_id).where(
-            (cls.model.access_level == ACL_ACCESS_VIEWER) & subject_filter
+            (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS)) & subject_filter
         )
 
     @classmethod
@@ -177,19 +179,19 @@ class KnowledgebaseAclService(CommonService):
         return cls.model.select(cls.model.kb_id).where(
             (cls.model.target_type == target_type)
             & (cls.model.target_id == target_id)
-            & (cls.model.access_level == ACL_ACCESS_VIEWER)
+            & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
         )
 
     @classmethod
     def shared_out_kb_id_query(cls, owner_user_id: str):
         return cls.model.select(cls.model.kb_id).where(
             (cls.model.created_by == owner_user_id)
-            & (cls.model.access_level == ACL_ACCESS_VIEWER)
+            & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
         )
 
     @classmethod
     def shared_kb_id_query(cls):
-        return cls.model.select(cls.model.kb_id).where(cls.model.access_level == ACL_ACCESS_VIEWER)
+        return cls.model.select(cls.model.kb_id).where(cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
 
     @classmethod
     @DB.connection_context()
@@ -199,9 +201,41 @@ class KnowledgebaseAclService(CommonService):
             return False
         return cls.model.select(cls.model.id).where(
             (cls.model.kb_id == kb_id)
-            & (cls.model.access_level == ACL_ACCESS_VIEWER)
+            & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
             & subject_filter
         ).count() > 0
+
+    @classmethod
+    @DB.connection_context()
+    def has_edit_access(cls, kb_id: str, user_id: str) -> bool:
+        subject_filter = cls._subject_filter(cls.get_subject_for_user_id(user_id))
+        if subject_filter is None:
+            return False
+        return cls.model.select(cls.model.id).where(
+            (cls.model.kb_id == kb_id)
+            & (cls.model.access_level == ACL_ACCESS_EDITOR)
+            & subject_filter
+        ).count() > 0
+
+    @classmethod
+    @DB.connection_context()
+    def get_effective_access_level(cls, kb_id: str, user_id: str) -> str | None:
+        subject_filter = cls._subject_filter(cls.get_subject_for_user_id(user_id))
+        if subject_filter is None:
+            return None
+        levels = {
+            row.access_level
+            for row in cls.model.select(cls.model.access_level).where(
+                (cls.model.kb_id == kb_id)
+                & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
+                & subject_filter
+            )
+        }
+        if ACL_ACCESS_EDITOR in levels:
+            return ACL_ACCESS_EDITOR
+        if ACL_ACCESS_VIEWER in levels:
+            return ACL_ACCESS_VIEWER
+        return None
 
     @classmethod
     @DB.connection_context()
@@ -302,8 +336,8 @@ class KnowledgebaseAclService(CommonService):
         if not target_id:
             raise ValueError("ACL target_id is required")
         access_level = _clean_text(item.get("access_level") or item.get("accessLevel") or ACL_ACCESS_VIEWER).lower()
-        if access_level != ACL_ACCESS_VIEWER:
-            raise ValueError("Only viewer ACL access_level is supported")
+        if access_level not in VALID_ACL_ACCESS_LEVELS:
+            raise ValueError(f"Invalid ACL access_level: {access_level}")
         return {
             "id": item.get("id") or get_uuid(),
             "kb_id": kb_id,
@@ -323,7 +357,8 @@ class KnowledgebaseAclService(CommonService):
         for item in items or []:
             normalized_item = cls.normalize_item(item, kb_id=kb_id, created_by=created_by)
             normalized.append(normalized_item)
-            for document_id in cls.normalize_document_ids(item):
+            document_ids = cls.normalize_document_ids(item) if normalized_item["access_level"] == ACL_ACCESS_VIEWER else []
+            for document_id in document_ids:
                 document_scopes.append(
                     {
                         "id": get_uuid(),
@@ -352,7 +387,7 @@ class KnowledgebaseAclService(CommonService):
         acl_rows = list(
             cls.model.select().where(
                 (cls.model.kb_id == kb_id)
-                & (cls.model.access_level == ACL_ACCESS_VIEWER)
+                & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
                 & subject_filter
             )
         )
@@ -367,6 +402,8 @@ class KnowledgebaseAclService(CommonService):
 
         allowed_doc_ids = []
         for acl_row in acl_rows:
+            if acl_row.access_level == ACL_ACCESS_EDITOR:
+                return None
             document_ids = doc_ids_by_acl_id.get(acl_row.id)
             if not document_ids:
                 return None

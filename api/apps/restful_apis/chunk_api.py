@@ -162,8 +162,11 @@ def _enrich_chunks_with_document_metadata(chunks: list[dict], metadata_fields=No
 @login_required
 @add_tenant_id_to_kwargs
 async def parse(tenant_id, dataset_id):
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
+    dataset_tenant_id = _get_dataset_tenant_id(dataset_id)
+    if not dataset_tenant_id:
+        return get_error_data_result(message=f"Cannot find the dataset {dataset_id}.")
     req = await get_request_json()
     if not req.get("document_ids"):
         return get_error_data_result("`document_ids` is required")
@@ -192,7 +195,7 @@ async def parse(tenant_id, dataset_id):
             == 0
         ):
             return get_error_data_result("Can't parse document that is currently being processed")
-        index_name = search.index_name(tenant_id)
+        index_name = search.index_name(dataset_tenant_id)
         if settings.docStoreConn.index_exist(index_name, dataset_id):
             settings.docStoreConn.delete({"doc_id": id}, index_name, dataset_id)
         else:
@@ -205,7 +208,7 @@ async def parse(tenant_id, dataset_id):
         TaskService.filter_delete([Task.doc_id == id])
         e, doc = DocumentService.get_by_id(id)
         doc = doc.to_dict()
-        doc["tenant_id"] = tenant_id
+        doc["tenant_id"] = dataset_tenant_id
         bucket, name = File2DocumentService.get_storage_address(doc_id=doc["id"])
         queue_tasks(doc, bucket, name, 0)
         success_count += 1
@@ -227,8 +230,11 @@ async def parse(tenant_id, dataset_id):
 @login_required
 @add_tenant_id_to_kwargs
 async def stop_parsing(tenant_id, dataset_id):
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
+    dataset_tenant_id = _get_dataset_tenant_id(dataset_id)
+    if not dataset_tenant_id:
+        return get_error_data_result(message=f"Cannot find the dataset {dataset_id}.")
     req = await get_request_json()
 
     if not req.get("document_ids"):
@@ -251,7 +257,7 @@ async def stop_parsing(tenant_id, dataset_id):
         cancel_all_task_of(id)
         info = {"run": "2", "progress": 0, "chunk_num": 0}
         DocumentService.update_by_id(id, info)
-        index_name = search.index_name(tenant_id)
+        index_name = search.index_name(dataset_tenant_id)
         if settings.docStoreConn.index_exist(index_name, dataset_id):
             settings.docStoreConn.delete({"doc_id": doc[0].id}, index_name, dataset_id)
         else:
@@ -516,8 +522,8 @@ async def get_chunk(tenant_id, dataset_id, document_id, chunk_id):
 async def add_chunk(tenant_id, dataset_id, document_id):
     from rag.nlp import rag_tokenizer, search
 
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
     dataset_tenant_id = _get_dataset_tenant_id(dataset_id)
     if not dataset_tenant_id:
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
@@ -605,8 +611,8 @@ async def add_chunk(tenant_id, dataset_id, document_id):
 async def rm_chunk(tenant_id, dataset_id, document_id):
     from rag.nlp import search
 
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
     dataset_tenant_id = _get_dataset_tenant_id(dataset_id)
     if not dataset_tenant_id:
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
@@ -655,8 +661,8 @@ async def update_chunk(tenant_id, dataset_id, document_id, chunk_id):
     from rag.app.qa import beAdoc, rmPrefix
     from rag.nlp import rag_tokenizer, search
 
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
     dataset_tenant_id = _get_dataset_tenant_id(dataset_id)
     if not dataset_tenant_id:
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
@@ -742,8 +748,8 @@ async def update_chunk(tenant_id, dataset_id, document_id, chunk_id):
 async def switch_chunks(tenant_id, dataset_id, document_id):
     from rag.nlp import search
 
-    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
     dataset_tenant_id = _get_dataset_tenant_id(dataset_id)
     if not dataset_tenant_id:
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")

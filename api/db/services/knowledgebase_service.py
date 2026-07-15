@@ -119,6 +119,15 @@ class KnowledgebaseService(CommonService):
         ).count() > 0
 
     @classmethod
+    def editable(cls, kb_id, user_id):
+        if cls.is_owner(kb_id, user_id):
+            return True
+
+        from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+
+        return KnowledgebaseAclService.has_edit_access(kb_id, user_id)
+
+    @classmethod
     @DB.connection_context()
     def is_parsed_done(cls, kb_id):
         # Check if all documents in the dataset have completed parsing
