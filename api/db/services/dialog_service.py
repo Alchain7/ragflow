@@ -32,9 +32,11 @@ from api.db.db_models import DB, Dialog
 from api.db.services.common_service import CommonService
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+from api.db.services.knowledgebase_normal_role_sync_service import KnowledgebaseNormalRoleSyncService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.langfuse_service import TenantLangfuseService
 from api.db.services.llm_service import LLMBundle
+from api.db.services.user_service import UserService
 from common.chat_prompt_config import normalize_prompt_config_for_kb_mode, sanitize_general_chat_history
 from common.metadata_utils import apply_meta_data_filter
 from api.utils.reference_metadata_utils import (
@@ -387,12 +389,10 @@ async def async_chat_solo(dialog, messages, stream=True, session_id=None):
         yield {"answer": answer, "reference": {}, "audio_binary": tts(tts_mdl, answer), "prompt": "", "created_at": time.time()}
 
 
-def get_models(dialog, trace_context=None, langfuse_session_id=None):
+def get_models(dialog, kb_ids=None, trace_context=None, langfuse_session_id=None):
     embd_mdl, chat_mdl, rerank_mdl, tts_mdl = None, None, None, None
-    kbs = KnowledgebaseService.get_by_ids(dialog.kb_ids)
+    kbs = KnowledgebaseService.get_by_ids(kb_ids if kb_ids is not None else dialog.kb_ids)
     embedding_list = list(set([kb.embd_id for kb in kbs]))
-    if len(embedding_list) > 1:
-        raise Exception("**ERROR**: Knowledge bases use different embedding models.")
 
     if embedding_list:
         embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(kbs[0].tenant_id, LLMType.EMBEDDING, embedding_list[0])
@@ -416,6 +416,83 @@ def get_models(dialog, trace_context=None, langfuse_session_id=None):
     if dialog.prompt_config.get("tts"):
         tts_mdl = _optional_tts_model(dialog.tenant_id, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
     return kbs, embd_mdl, rerank_mdl, chat_mdl, tts_mdl
+
+
+async def retrieve_by_embedding_groups(
+    retriever,
+    question,
+    kbs,
+    page,
+    page_size,
+    similarity_threshold,
+    vector_similarity_weight,
+    doc_ids=None,
+    top=1024,
+    aggs=False,
+    rerank_mdl=None,
+    rank_feature=None,
+    trace_id=None,
+):
+    """Embed and retrieve per embedding space before merging candidate chunks."""
+    groups = {}
+    for kb in kbs:
+        groups.setdefault(kb.embd_id or f"__tenant_default__:{kb.tenant_id}", []).append(kb)
+    mixed_embedding = len(groups) > 1
+    chunks, doc_aggs = [], []
+    for group_kbs in groups.values():
+        group_kb = group_kbs[0]
+        if group_kb.embd_id:
+            owner_tenant_id, model_config = get_model_config_from_provider_instance_with_fallback(
+                group_kb.tenant_id,
+                LLMType.EMBEDDING,
+                group_kb.embd_id,
+            )
+        else:
+            owner_tenant_id = group_kb.tenant_id
+            model_config = get_tenant_default_model_by_type(group_kb.tenant_id, LLMType.EMBEDDING)
+        embedding_model = LLMBundle(owner_tenant_id, model_config)
+        group_result = await _retrieve_with_optional_rerank(
+            retriever,
+            question,
+            embedding_model,
+            list(dict.fromkeys(kb.tenant_id for kb in group_kbs)),
+            [kb.id for kb in group_kbs],
+            page,
+            max(page_size, min(top, page_size * 3)),
+            similarity_threshold,
+            vector_similarity_weight,
+            doc_ids=doc_ids,
+            top=top,
+            aggs=aggs,
+            rerank_mdl=rerank_mdl,
+            rank_feature=rank_feature,
+            trace_id=trace_id,
+        )
+        group_chunks = group_result.get("chunks") or []
+        if mixed_embedding and rerank_mdl is None:
+            scores = [float(chunk.get("similarity", 0) or 0) for chunk in group_chunks]
+            if scores and max(scores) > min(scores):
+                minimum, maximum = min(scores), max(scores)
+                for chunk in group_chunks:
+                    chunk["similarity"] = (float(chunk.get("similarity", 0) or 0) - minimum) / (maximum - minimum)
+            elif scores:
+                for chunk in group_chunks:
+                    chunk["similarity"] = 1.0
+        chunks.extend(group_chunks)
+        doc_aggs.extend(group_result.get("doc_aggs") or [])
+    deduped_chunks = {
+        str(chunk.get("id") or chunk.get("chunk_id") or index): chunk
+        for index, chunk in enumerate(chunks)
+    }
+    return {
+        "chunks": sorted(
+            deduped_chunks.values(),
+            key=lambda chunk: float(chunk.get("similarity", 0) or 0),
+            reverse=True,
+        ),
+        "doc_aggs": doc_aggs,
+        "total": len(deduped_chunks),
+    }, mixed_embedding
 
 
 def split_file_attachments(files: list[dict] | None, raw: bool = False) -> tuple[list[str], list[str] | list[dict]]:
@@ -636,7 +713,32 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             pass
 
     check_langfuse_tracer_ts = timer()
-    kbs, embd_mdl, rerank_mdl, chat_mdl, tts_mdl = get_models(dialog, trace_context=trace_context, langfuse_session_id=session_id)
+    source_kb_ids = list(dialog.kb_ids or [])
+    effective_kb_ids = list(source_kb_ids)
+    effective_kb_mapping = {kb_id: kb_id for kb_id in source_kb_ids}
+    normal_role_unavailable = []
+    if source_kb_ids:
+        user_id = kwargs.get("user_id") or kwargs.get("tenant_id") or dialog.tenant_id
+        user_ok, user = UserService.get_by_id(user_id)
+        if user_ok and user:
+            effective = KnowledgebaseNormalRoleSyncService.resolve_effective_dataset_ids(source_kb_ids, user)
+            effective_kb_ids = effective["dataset_ids"]
+            effective_kb_mapping = effective["mapping"]
+            normal_role_unavailable = effective["unavailable"]
+        if not effective_kb_ids and not use_web_search:
+            yield {
+                "answer": "**ERROR**: The selected knowledge base is waiting for normal-role synchronization.",
+                "reference": {"unavailable_datasets": normal_role_unavailable},
+                "final": True,
+            }
+            return
+    kbs, embd_mdl, rerank_mdl, chat_mdl, tts_mdl = get_models(
+        dialog,
+        effective_kb_ids,
+        trace_context=trace_context,
+        langfuse_session_id=session_id,
+    )
+    mixed_embedding = len({kb.embd_id for kb in kbs}) > 1
     toolcall_session, tools = kwargs.get("toolcall_session"), kwargs.get("tools")
     if toolcall_session and tools:
         chat_mdl.bind_tools(toolcall_session, tools)
@@ -660,20 +762,20 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         attachments_ = "\n\n".join(text_attachments)
 
     include_reference_metadata, metadata_fields = _resolve_reference_metadata(prompt_config, request_payload=kwargs)
-    field_map = KnowledgebaseService.get_field_map(dialog.kb_ids)
+    field_map = KnowledgebaseService.get_field_map(effective_kb_ids)
     logging.debug(f"field_map retrieved: {field_map}")
     # try to use sql if field mapping is good to go
     if field_map:
         logging.debug("Use SQL to retrieval:{}".format(questions[-1]))
-        ans = await use_sql(questions[-1], field_map, dialog.tenant_id, chat_mdl, prompt_config.get("quote", True), dialog.kb_ids)
+        ans = await use_sql(questions[-1], field_map, dialog.tenant_id, chat_mdl, prompt_config.get("quote", True), effective_kb_ids)
         # For aggregate queries (COUNT, SUM, etc.), chunks may be empty but answer is still valid
         if ans and (ans.get("reference", {}).get("chunks") or ans.get("answer")):
             if include_reference_metadata and ans.get("reference", {}).get("chunks"):
-                if len(dialog.kb_ids) != 1 and any(not c.get("kb_id") for c in ans["reference"]["chunks"]):
+                if len(effective_kb_ids) != 1 and any(not c.get("kb_id") for c in ans["reference"]["chunks"]):
                     logging.warning(
                         "Skipping some _enrich_chunks_with_document_metadata results because "
                         "dialog.kb_ids has %d entries and use_sql returned chunks without kb_id.",
-                        len(dialog.kb_ids),
+                        len(effective_kb_ids),
                     )
                 _enrich_chunks_with_document_metadata(ans["reference"]["chunks"], metadata_fields)
             yield ans
@@ -711,13 +813,15 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             questions[-1],
             chat_mdl,
             attachments,
-            kb_ids=dialog.kb_ids,
-            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(dialog.kb_ids),
+            kb_ids=effective_kb_ids,
+            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(effective_kb_ids),
         )
-    if dialog.kb_ids:
+    if source_kb_ids:
         acl_user_id = kwargs.get("user_id") or kwargs.get("tenant_id") or getattr(dialog, "tenant_id", "")
-        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(dialog.kb_ids, acl_user_id)
+        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(source_kb_ids, acl_user_id)
         attachments = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, attachments)
+        if any(source_kb_id != effective_kb_id for source_kb_id, effective_kb_id in effective_kb_mapping.items()):
+            attachments = KnowledgebaseNormalRoleSyncService.map_document_ids(attachments, effective_kb_mapping)
 
     if prompt_config.get("keyword", False):
         questions[-1] = questions[-1] + "," + await keyword_extraction(chat_mdl, questions[-1])
@@ -731,7 +835,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         logging.debug("Proceeding with retrieval")
         tenant_ids = list(set([kb.tenant_id for kb in kbs]))
         knowledges = []
-        if prompt_config.get("reasoning", False) or kwargs.get("reasoning"):
+        if (prompt_config.get("reasoning", False) or kwargs.get("reasoning")) and not mixed_embedding:
             reasoner = DeepResearcher(
                 chat_mdl,
                 prompt_config,
@@ -739,7 +843,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                     retriever.retrieval,
                     embd_mdl=embd_mdl,
                     tenant_ids=tenant_ids,
-                    kb_ids=dialog.kb_ids,
+                    kb_ids=effective_kb_ids,
                     page=1,
                     page_size=dialog.top_n,
                     similarity_threshold=0.2,
@@ -769,13 +873,28 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             await task
 
         else:
-            if embd_mdl:
+            if mixed_embedding:
+                kbinfos, _ = await retrieve_by_embedding_groups(
+                    retriever,
+                    " ".join(questions),
+                    kbs,
+                    1,
+                    dialog.top_n,
+                    dialog.similarity_threshold,
+                    dialog.vector_similarity_weight,
+                    doc_ids=attachments,
+                    top=dialog.top_k,
+                    aggs=True,
+                    rerank_mdl=rerank_mdl,
+                    rank_feature=label_question(" ".join(questions), kbs),
+                )
+            elif embd_mdl:
                 kbinfos = await _retrieve_with_optional_rerank(
                     retriever,
                     " ".join(questions),
                     embd_mdl,
                     tenant_ids,
-                    dialog.kb_ids,
+                    effective_kb_ids,
                     1,
                     dialog.top_n,
                     dialog.similarity_threshold,
@@ -796,8 +915,8 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                 tav_res = tav.retrieve_chunks(" ".join(questions))
                 kbinfos["chunks"].extend(tav_res["chunks"])
                 kbinfos["doc_aggs"].extend(tav_res["doc_aggs"])
-            if prompt_config.get("use_kg"):
-                ck = await settings.kg_retriever.retrieval(" ".join(questions), tenant_ids, dialog.kb_ids, embd_mdl, chat_mdl)
+            if prompt_config.get("use_kg") and not mixed_embedding:
+                ck = await settings.kg_retriever.retrieval(" ".join(questions), tenant_ids, effective_kb_ids, embd_mdl, chat_mdl)
                 if ck["content_with_weight"]:
                     kbinfos["chunks"].insert(0, ck)
 
@@ -808,6 +927,11 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             metadata_fields,
         )
         _enrich_chunks_with_document_metadata(kbinfos.get("chunks", []), metadata_fields)
+    kbinfos["validation"] = {
+        "mixed_embedding": mixed_embedding,
+        "rerank_configured": rerank_mdl is not None,
+        "unavailable_datasets": normal_role_unavailable,
+    }
 
     knowledges = kb_prompt(kbinfos, max_tokens)
     logging.debug("{}->{}".format(" ".join(questions), "\n->".join(knowledges)))
@@ -848,10 +972,10 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         if knowledges and (prompt_config.get("quote", True) and kwargs.get("quote", True)):
             idx = set([])
             normalized_answer = normalize_arabic_digits(answer) or ""
-            if embd_mdl and not CITATION_MARKER_PATTERN.search(normalized_answer):
+            if embd_mdl and not mixed_embedding and not CITATION_MARKER_PATTERN.search(normalized_answer):
                 # Main retrieval no longer ships chunk vectors back from ES.
                 # Pull them on demand for the chunks we are about to cite.
-                await _hydrate_chunk_vectors(retriever, kbinfos.get("chunks", []), tenant_ids, dialog.kb_ids)
+                await _hydrate_chunk_vectors(retriever, kbinfos.get("chunks", []), tenant_ids, effective_kb_ids)
                 answer, idx = retriever.insert_citations(
                     answer,
                     [ck["content_ltks"] for ck in kbinfos["chunks"]],
@@ -1662,6 +1786,20 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
     meta_data_filter = search_config.get("meta_data_filter")
     include_reference_metadata, metadata_fields = _resolve_reference_metadata(search_config)
 
+    source_kb_ids = list(kb_ids or [])
+    user_ok, user = UserService.get_by_id(tenant_id)
+    if user_ok and user:
+        effective = KnowledgebaseNormalRoleSyncService.resolve_effective_dataset_ids(source_kb_ids, user)
+        kb_ids = effective["dataset_ids"]
+        if any(source_kb_id != effective_kb_id for source_kb_id, effective_kb_id in effective["mapping"].items()):
+            doc_ids = KnowledgebaseNormalRoleSyncService.map_document_ids(doc_ids, effective["mapping"])
+    if not kb_ids:
+        yield {
+            "answer": "**ERROR**: The selected knowledge base is waiting for normal-role synchronization.",
+            "reference": {},
+            "final": True,
+        }
+        return
     kbs = KnowledgebaseService.get_by_ids(kb_ids)
     if not kbs:
         if not kb_ids:
@@ -1672,6 +1810,7 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
         return
 
     embedding_list = list(set([kb.embd_id for kb in kbs]))
+    mixed_embedding = len(embedding_list) > 1
 
     is_knowledge_graph = all([kb.parser_id == ParserType.KG for kb in kbs])
     retriever = settings.retriever if not is_knowledge_graph else settings.kg_retriever
@@ -1711,22 +1850,39 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
         full_text_weight,
     )
 
-    kbinfos = await retriever.retrieval(
-        question=question,
-        embd_mdl=embd_mdl,
-        tenant_ids=tenant_ids,
-        kb_ids=kb_ids,
-        page=1,
-        page_size=12,
-        similarity_threshold=search_config.get("similarity_threshold", 0.1),
-        vector_similarity_weight=vector_similarity_weight,
-        top=search_config.get("top_k", 1024),
-        doc_ids=doc_ids,
-        aggs=True,
-        rerank_mdl=rerank_mdl,
-        rank_feature=label_question(question, kbs),
-        trace_id=search_id,
-    )
+    if mixed_embedding:
+        kbinfos, _ = await retrieve_by_embedding_groups(
+            retriever,
+            question,
+            kbs,
+            1,
+            12,
+            search_config.get("similarity_threshold", 0.1),
+            vector_similarity_weight,
+            doc_ids=doc_ids,
+            top=search_config.get("top_k", 1024),
+            aggs=True,
+            rerank_mdl=rerank_mdl,
+            rank_feature=label_question(question, kbs),
+            trace_id=search_id,
+        )
+    else:
+        kbinfos = await retriever.retrieval(
+            question=question,
+            embd_mdl=embd_mdl,
+            tenant_ids=tenant_ids,
+            kb_ids=kb_ids,
+            page=1,
+            page_size=12,
+            similarity_threshold=search_config.get("similarity_threshold", 0.1),
+            vector_similarity_weight=vector_similarity_weight,
+            top=search_config.get("top_k", 1024),
+            doc_ids=doc_ids,
+            aggs=True,
+            rerank_mdl=rerank_mdl,
+            rank_feature=label_question(question, kbs),
+            trace_id=search_id,
+        )
     if include_reference_metadata:
         logging.debug(
             "reference_metadata enrichment enabled for async_ask: chunk_count=%d metadata_fields=%s",
@@ -1744,8 +1900,11 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
         nonlocal knowledges, kbinfos, sys_prompt
         # Main retrieval no longer ships chunk vectors back from ES. Pull
         # them on demand for the chunks we are about to cite.
-        await _hydrate_chunk_vectors(retriever, kbinfos.get("chunks", []), tenant_ids, kb_ids)
-        answer, idx = retriever.insert_citations(answer, [ck["content_ltks"] for ck in kbinfos["chunks"]], [ck["vector"] for ck in kbinfos["chunks"]], embd_mdl, tkweight=0.7, vtweight=0.3)
+        if not mixed_embedding:
+            await _hydrate_chunk_vectors(retriever, kbinfos.get("chunks", []), tenant_ids, kb_ids)
+            answer, idx = retriever.insert_citations(answer, [ck["content_ltks"] for ck in kbinfos["chunks"]], [ck["vector"] for ck in kbinfos["chunks"]], embd_mdl, tkweight=0.7, vtweight=0.3)
+        else:
+            idx = set()
         idx = set([kbinfos["chunks"][int(i)]["doc_id"] for i in idx])
         recall_docs = [d for d in kbinfos["doc_aggs"] if d["doc_id"] in idx]
         if not recall_docs:
