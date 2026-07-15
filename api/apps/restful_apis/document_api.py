@@ -175,8 +175,8 @@ async def update_document(tenant_id, dataset_id, document_id):
     req = await get_request_json()
 
     # Verify ownership and existence of dataset and document
-    if not KnowledgebaseService.query(id=dataset_id, tenant_id=tenant_id):
-        return get_error_data_result(message="You don't own the dataset.")
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
+        return get_error_data_result(message="You cannot edit the dataset.")
     e, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not e:
         return get_error_data_result(message="Can't find this dataset!")
@@ -271,8 +271,8 @@ async def metadata_summary(dataset_id, tenant_id):
       200:
         description: Metadata summary retrieved successfully.
     """
-    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
+    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot access the dataset {dataset_id}. ")
     # Get doc_ids from query parameters (comma-separated string)
     doc_ids_param = request.args.get("doc_ids", "")
     doc_ids = doc_ids_param.split(",") if doc_ids_param else None
@@ -317,8 +317,8 @@ async def metadata_batch_update(dataset_id, tenant_id):
       200:
         description: Metadata updated successfully.
     """
-    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}. ")
 
     req = await get_request_json()
     selector = req.get("selector", {}) or {}
@@ -441,7 +441,7 @@ async def upload_document(dataset_id, tenant_id):
         logging.error(f"Can't find the dataset with ID {dataset_id}!")
         return get_error_data_result(message=f"Can't find the dataset with ID {dataset_id}!", code=RetCode.DATA_ERROR)
 
-    if kb.tenant_id != tenant_id:
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         logging.error("No authorization.")
         return get_error_data_result(message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
 
@@ -486,9 +486,9 @@ async def _upload_web_document(dataset_id, kb, tenant_id, department_fields):
     if not blob:
         return server_error_response(ValueError("Download failure."))
 
-    root_folder = FileService.get_root_folder(tenant_id)
-    FileService.init_knowledgebase_docs(root_folder["id"], tenant_id)
-    kb_root_folder = FileService.get_kb_folder(tenant_id)
+    root_folder = FileService.get_root_folder(kb.tenant_id)
+    FileService.init_knowledgebase_docs(root_folder["id"], kb.tenant_id)
+    kb_root_folder = FileService.get_kb_folder(kb.tenant_id)
     kb_folder = FileService.new_a_file_from_kb(kb.tenant_id, kb.name, kb_root_folder["id"])
 
     try:
@@ -615,6 +615,7 @@ async def _upload_local_documents(kb, tenant_id, department_fields):
         parent_path=form.get("parent_path"),
         parser_config_override=parser_config_override,
         department_fields=department_fields,
+        storage_tenant_id=kb.tenant_id,
     )
     if err:
         msg = "\n".join(err)
@@ -1086,8 +1087,8 @@ async def delete_documents(tenant_id, dataset_id):
 
     try:
         # Validate dataset exists and user has permission
-        if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
-            return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
+        if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+            return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}. ")
 
         # Get documents to delete
         doc_ids = req.get("ids") or []
@@ -1114,8 +1115,9 @@ async def delete_documents(tenant_id, dataset_id):
         else:
             doc_ids = unique_doc_ids
 
-        # Delete documents using existing FileService.delete_docs
-        errors = await thread_pool_exec(FileService.delete_docs, doc_ids, tenant_id)
+        _, kb = KnowledgebaseService.get_by_id(dataset_id)
+        # Resource cleanup must use the knowledge base owner's file tree.
+        errors = await thread_pool_exec(FileService.delete_docs, doc_ids, kb.tenant_id)
 
         if errors:
             return get_error_data_result(message=str(errors))
@@ -1167,8 +1169,8 @@ async def update_metadata_config(tenant_id, dataset_id, document_id):
         description: Document updated successfully.
     """
     # Verify ownership and existence of dataset
-    if not KnowledgebaseService.query(id=dataset_id, tenant_id=tenant_id):
-        return get_error_data_result(message="You don't own the dataset.")
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
+        return get_error_data_result(message="You cannot edit the dataset.")
 
     # Verify document exists in the dataset
     doc = DocumentService.query(id=document_id, kb_id=dataset_id)
@@ -1303,9 +1305,8 @@ async def update_metadata(tenant_id, dataset_id):
         description: Metadata updated successfully.
     """
     # Verify ownership of dataset
-    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
-
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
     # Get request body
     req = await get_request_json()
     selector = req.get("selector", {}) or {}
@@ -1477,8 +1478,11 @@ async def parse_documents(tenant_id, dataset_id):
       200:
         description: Successful operation.
     """
-    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
+    found, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not found:
+        return get_error_data_result(message=f"Cannot find the dataset {dataset_id}.")
 
     req = await get_request_json()
     if req is None:
@@ -1530,11 +1534,11 @@ async def parse_documents(tenant_id, dataset_id):
 
                 DocumentService.update_by_id(doc_id, info)
                 TaskService.filter_delete([Task.doc_id == doc_id])
-                if settings.docStoreConn.index_exist(search.index_name(tenant_id), doc.kb_id):
-                    settings.docStoreConn.delete({"doc_id": doc_id}, search.index_name(tenant_id), doc.kb_id)
+                if settings.docStoreConn.index_exist(search.index_name(kb.tenant_id), doc.kb_id):
+                    settings.docStoreConn.delete({"doc_id": doc_id}, search.index_name(kb.tenant_id), doc.kb_id)
 
                 doc_dict = doc.to_dict()
-                DocumentService.run(tenant_id, doc_dict, kb_table_num_map)
+                DocumentService.run(kb.tenant_id, doc_dict, kb_table_num_map)
                 success_count += 1
 
             result = {"success_count": success_count}
@@ -1589,8 +1593,11 @@ async def stop_parse_documents(tenant_id, dataset_id):
       200:
         description: Successful operation.
     """
-    if not KnowledgebaseService.is_owner(kb_id=dataset_id, user_id=tenant_id):
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}.")
+    if not KnowledgebaseService.editable(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=f"You cannot edit the dataset {dataset_id}.")
+    found, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not found:
+        return get_error_data_result(message=f"Cannot find the dataset {dataset_id}.")
 
     req = await get_request_json()
     if req is None:
@@ -1644,7 +1651,7 @@ async def stop_parse_documents(tenant_id, dataset_id):
                         "chunk_num": 0,
                     },
                 )
-                index_name = search.index_name(tenant_id)
+                index_name = search.index_name(kb.tenant_id)
                 if settings.docStoreConn.index_exist(index_name, doc.kb_id):
                     settings.docStoreConn.delete({"doc_id": doc.id}, index_name, doc.kb_id)
                 success_count += 1
@@ -1911,8 +1918,8 @@ async def batch_update_document_status(tenant_id, dataset_id):
         return get_error_argument_result(message=f'"Status" must be either 0 or 1:{status}!')
 
     # Verify dataset ownership
-    if not KnowledgebaseService.query(id=dataset_id, tenant_id=tenant_id):
-        return get_error_data_result(message="You don't own the dataset.")
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
+        return get_error_data_result(message="You cannot edit the dataset.")
 
     e, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not e:

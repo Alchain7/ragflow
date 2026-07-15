@@ -70,10 +70,22 @@ def _list_arg(value):
 
 def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
     is_owner = data.get("tenant_id") == tenant_id
-    data["is_owner"] = is_owner
-    data["readonly"] = not is_owner
     owner_id = data.get("tenant_id") or ""
     owner_name = data.get("nickname") or ""
+    if owner_id and not owner_name:
+        owners = UserService.get_by_ids([owner_id])
+        if owners:
+            owner_name = owners[0].nickname or ""
+            data["nickname"] = owner_name
+
+    access_level = "owner" if is_owner else KnowledgebaseAclService.get_effective_access_level(data.get("id") or "", tenant_id)
+    can_edit = is_owner or access_level == "editor"
+    data["is_owner"] = is_owner
+    data["access_level"] = access_level or "viewer"
+    data["can_edit"] = can_edit
+    data["readonly"] = not can_edit
+    data["creator"] = {"id": owner_id, "name": owner_name}
+    data["creator_name"] = owner_name
     if is_owner:
         data["source_type"] = "self"
         data["source_label"] = "自建"
@@ -400,8 +412,8 @@ async def update_dataset(tenant_id: str, dataset_id: str, req: dict):
     if not req:
         return False, "No properties were modified"
 
-    kb = KnowledgebaseService.get_or_none(id=dataset_id, tenant_id=tenant_id)
-    if kb is None:
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok or not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
 
     # Extract ext field for additional parameters
@@ -462,14 +474,14 @@ async def update_dataset(tenant_id: str, dataset_id: str, req: dict):
         req["pipeline_id"] = ""
 
     if "name" in req and req["name"].lower() != kb.name.lower():
-        exists = KnowledgebaseService.get_or_none(name=req["name"], tenant_id=tenant_id, status=StatusEnum.VALID.value)
+        exists = KnowledgebaseService.get_or_none(name=req["name"], tenant_id=kb.tenant_id, status=StatusEnum.VALID.value)
         if exists:
             return False, f"Dataset name '{req['name']}' already exists"
 
     if "embd_id" in req:
         if not req["embd_id"]:
             req["embd_id"] = kb.embd_id
-        ok, err = verify_embedding_availability(req["embd_id"], tenant_id)
+        ok, err = verify_embedding_availability(req["embd_id"], kb.tenant_id)
         if not ok:
             return False, err
 
@@ -809,7 +821,7 @@ def delete_knowledge_graph(dataset_id: str, tenant_id: str):
     :param tenant_id: tenant ID
     :return: (success, result) or (success, error_message)
     """
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, "No authorization."
     _, kb = KnowledgebaseService.get_by_id(dataset_id)
     from rag.nlp import search
@@ -841,7 +853,7 @@ def run_index(dataset_id: str, tenant_id: str, index_type: str):
 
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -1001,8 +1013,8 @@ def get_auto_metadata(dataset_id: str, tenant_id: str):
     :param tenant_id: tenant ID
     :return: (success, result) or (success, error_message)
     """
-    kb = KnowledgebaseService.get_or_none(id=dataset_id, tenant_id=tenant_id)
-    if kb is None:
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok or not KnowledgebaseService.accessible(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
     parser_cfg = kb.parser_config or {}
     return True, {"metadata": parser_cfg.get("metadata") or [], "built_in_metadata": parser_cfg.get("built_in_metadata") or []}
@@ -1017,8 +1029,8 @@ async def update_auto_metadata(dataset_id: str, tenant_id: str, cfg: dict):
     :param cfg: auto-metadata configuration
     :return: (success, result) or (success, error_message)
     """
-    kb = KnowledgebaseService.get_or_none(id=dataset_id, tenant_id=tenant_id)
-    if kb is None:
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok or not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
 
     parser_cfg = kb.parser_config or {}
@@ -1043,7 +1055,7 @@ def delete_tags(dataset_id: str, tenant_id: str, tags: list[str]):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -1165,7 +1177,7 @@ def delete_index(dataset_id: str, tenant_id: str, index_type: str, wipe: bool = 
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -1216,7 +1228,7 @@ def run_embedding(dataset_id: str, tenant_id: str):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -1239,8 +1251,8 @@ def run_embedding(dataset_id: str, tenant_id: str):
 
     kb_table_num_map = {}
     for doc in documents:
-        doc["tenant_id"] = tenant_id
-        DocumentService.run(tenant_id, doc, kb_table_num_map)
+        doc["tenant_id"] = kb.tenant_id
+        DocumentService.run(kb.tenant_id, doc, kb_table_num_map)
 
     return True, {"scheduled_count": len(documents)}
 
@@ -1258,7 +1270,7 @@ def rename_tag(dataset_id: str, tenant_id: str, from_tag: str, to_tag: str):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
-    if not KnowledgebaseService.is_owner(dataset_id, tenant_id):
+    if not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, "No authorization."
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
