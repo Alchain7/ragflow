@@ -19,7 +19,7 @@ from copy import deepcopy
 
 from api.apps.services import model_config_service
 from api.db.services.system_settings_service import SystemSettingsService
-from common.chat_prompt_config import GENERAL_CHAT_SYSTEM_PROMPT
+from common.chat_prompt_config import GENERAL_CHAT_SYSTEM_PROMPT, normalize_prompt_config_for_kb_mode
 
 
 PLATFORM_CONFIG_SETTING = "chat_config.platform"
@@ -36,6 +36,7 @@ VALID_SCOPES = {SCOPE_PLATFORM, SCOPE_PERSONAL, SCOPE_EFFECTIVE}
 CHAT_CONFIG_SOURCE_KEY = "_chat_config_source"
 CHAT_CONFIG_SOURCE_FIELD = "chat_config_source"
 PERSONAL_CHAT_CONFIG_KEY = "_personal_chat_config"
+RUNTIME_SELECTION_ONLY_FIELD = "runtime_selection_only"
 
 CHAT_DISPLAY_FIELDS = {
     "icon",
@@ -279,6 +280,25 @@ def _common_runtime_selection_update(payload, current_config=None):
     filtered = {key: value for key, value in payload.items() if key not in CHAT_RUNTIME_CONFIG_FIELDS}
     if _has_dataset_selection(payload):
         filtered["kb_ids"] = _dataset_selection_from(payload)
+    if payload.get("llm_id"):
+        filtered["llm_id"] = payload["llm_id"]
+        filtered["llm_setting"] = _safe_model_setting_from(payload, current_config)
+    return filtered
+
+
+def _runtime_selection_only_update(payload, current_config=None):
+    has_model_selection = bool(CHAT_MODEL_SELECTION_FIELDS.intersection((payload or {}).keys()))
+    if not _has_dataset_selection(payload) and not has_model_selection:
+        return None
+
+    filtered = {}
+    if _has_dataset_selection(payload):
+        kb_ids = _dataset_selection_from(payload)
+        filtered["kb_ids"] = kb_ids
+        filtered["prompt_config"] = normalize_prompt_config_for_kb_mode(
+            (current_config or {}).get("prompt_config"),
+            bool(kb_ids),
+        )
     if payload.get("llm_id"):
         filtered["llm_id"] = payload["llm_id"]
         filtered["llm_setting"] = _safe_model_setting_from(payload, current_config)
@@ -579,13 +599,17 @@ def apply_platform_defaults_to_create_payload(user, payload, *, allow_personal=F
         ok, filtered = filter_chat_update_payload(user, payload)
         return ok, filtered
 
-    platform_config = platform_config_storage_fields(user)
     merged = deepcopy(payload)
+    runtime_selection_only = merged.pop(RUNTIME_SELECTION_ONLY_FIELD, False) is True
+    platform_config = platform_config_storage_fields(user)
     explicit_dataset_selection = _has_dataset_selection(payload)
+    explicit_model_selection = runtime_selection_only and bool(payload.get("llm_id"))
     for key, value in platform_config.items():
         if key in CHAT_DISPLAY_FIELDS and key in merged:
             continue
         if explicit_dataset_selection and key in CHAT_DATASET_SELECTION_FIELDS:
+            continue
+        if explicit_model_selection and key in CHAT_MODEL_SELECTION_FIELDS:
             continue
         merged[key] = value
     return True, merged
@@ -594,8 +618,15 @@ def apply_platform_defaults_to_create_payload(user, payload, *, allow_personal=F
 def filter_chat_update_payload(user, payload, current_config=None):
     role = get_user_chat_config_role(user)
     payload = deepcopy(payload or {})
+    runtime_selection_only = payload.pop(RUNTIME_SELECTION_ONLY_FIELD, False) is True
     requested_source = payload.pop(CHAT_CONFIG_SOURCE_FIELD, None)
     setting_fields = CHAT_RUNTIME_CONFIG_FIELDS.intersection(payload.keys())
+
+    if runtime_selection_only:
+        runtime_payload = _runtime_selection_only_update(payload, current_config)
+        if runtime_payload is None:
+            return False, "Runtime selection requires dataset_ids or llm_id"
+        return True, runtime_payload
 
     if requested_source == SCOPE_PLATFORM:
         if not can_write_scope(role, SCOPE_PERSONAL):

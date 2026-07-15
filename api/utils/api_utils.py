@@ -21,6 +21,7 @@ import json
 import logging
 import sys
 import time
+import uuid
 from copy import deepcopy
 from functools import wraps
 from typing import Any
@@ -30,6 +31,7 @@ from quart import (
     jsonify,
     request,
     has_app_context,
+    has_request_context,
 )
 from werkzeug.exceptions import BadRequest as WerkzeugBadRequest
 
@@ -248,6 +250,34 @@ def add_tenant_id_to_kwargs(func):
 def get_json_result(code: RetCode = RetCode.SUCCESS, message="success", data=None):
     response = {"code": code, "message": message, "data": data}
     return _safe_jsonify(response)
+
+
+def get_integration_error_result(
+    *,
+    code: int,
+    error_code: str,
+    message: str,
+    http_status: int,
+    retryable: bool = False,
+    request_id: str | None = None,
+):
+    """Build the stable error contract used by external retrieval clients."""
+    if request_id is None and has_request_context():
+        request_id = request.headers.get("X-Request-ID") or request.headers.get("X-Trace-ID")
+    request_id = request_id or uuid.uuid4().hex
+    response = _safe_jsonify(
+        {
+            "code": int(code),
+            "error_code": str(error_code),
+            "message": str(message),
+            "request_id": str(request_id),
+            "retryable": bool(retryable),
+        }
+    )
+    if hasattr(response, "status_code"):
+        response.status_code = int(http_status)
+        response.headers["X-Request-ID"] = str(request_id)
+    return response
 
 
 def build_error_result(code=RetCode.FORBIDDEN, message="success"):

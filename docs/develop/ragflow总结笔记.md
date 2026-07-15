@@ -110,7 +110,8 @@ RAGFlow 本身更偏向 AI、RAG、知识库、文档解析、检索和问答能
 4. RuoYi 校验账号密码并返回 `access_token`。
 5. RAGFlow 使用 RuoYi token 调用 `/system/user/getInfo` 获取当前用户信息。
 6. RAGFlow 将 RuoYi 用户同步成本地影子用户。
-7. 后续请求使用 `Authorization: Bearer <RuoYi access_token>` 访问 RAGFlow。
+7. RAGFlow 将本地登录凭证写入响应体 `access_token` 和响应头 `Authorization`，后续业务请求使用 RAGFlow 本地认证值访问 RAGFlow。
+8. RuoYi 原始 token 作为 `ruoyi_access_token` 返回，主要用于需要继续联动 RuoYi 的场景，不作为普通 RAGFlow 业务接口的主认证值。
 
 核心思路：
 
@@ -125,8 +126,8 @@ RAGFlow 本身更偏向 AI、RAG、知识库、文档解析、检索和问答能
 | --- | --- |
 | 新增认证开关 | 通过 `AUTH_PROVIDER` 或 `authentication.provider` 控制认证模式。当值为 `ruoyi` 时启用 RuoYi 登录。 |
 | 改造登录接口 | `/api/v1/auth/login` 在 RuoYi 模式下不再走本地密码校验，而是调用 RuoYi 登录接口。 |
-| 改造 token 来源 | 登录成功后返回 RuoYi `access_token`，并放入响应头 `Authorization: Bearer <token>`。 |
-| 改造当前用户识别 | 后续请求通过 RuoYi token 调用 RuoYi 用户信息接口，再同步并解析成本地 `current_user`。 |
+| 改造 token 来源 | 登录成功后 RAGFlow 返回本地 `access_token`，并放入响应头 `Authorization`；RuoYi 原始 token 放在 `ruoyi_access_token`。 |
+| 改造当前用户识别 | RuoYi 登录只负责认证和用户信息同步；普通 RAGFlow 业务接口继续用本地认证值解析 `current_user`。 |
 | 关闭本地 session fallback | RuoYi 模式下不再允许没有 `Authorization` 请求头时回退到本地 session，避免绕过统一身份认证。 |
 | 新增用户同步逻辑 | RuoYi 用户登录后，同步或创建 RAGFlow 本地影子用户，保证知识库、文件等业务数据仍挂在本地用户 ID 下。 |
 | 改造登出接口 | `/api/v1/auth/logout` 在 RuoYi 模式下会调用 RuoYi 登出接口，再失效 RAGFlow 本地 `access_token`。 |
@@ -158,13 +159,13 @@ RAGFlow 本身更偏向 AI、RAG、知识库、文档解析、检索和问答能
 
 | 接口 | 影响 |
 | --- | --- |
-| `POST /api/v1/auth/login` | 直接受影响。RuoYi 模式下调用 RuoYi 登录，返回 RuoYi token。 |
+| `POST /api/v1/auth/login` | 直接受影响。RuoYi 模式下调用 RuoYi 登录，但返回给前端的主业务认证值是 RAGFlow 本地 `access_token`，RuoYi token 放在 `ruoyi_access_token`。 |
 | `POST /api/v1/auth/logout` | 直接受影响。RuoYi 模式下调用 RuoYi 登出，再失效 RAGFlow 本地 token。 |
-| `GET /api/v1/users/me` | 当前用户来自 RuoYi token 解析后的本地影子用户，返回中包含 `ruoyiUserId`、`ruoyiRoles` 等信息。 |
-| `PATCH /api/v1/users/me` | 鉴权方式受影响，需要 RuoYi token；修改的仍是 RAGFlow 本地用户资料。RuoYi 模式下建议前端不要开放本地改密入口。 |
-| 所有 `@login_required` 接口 | 间接受影响。`current_user` 都由 RuoYi token 解析后映射得到，不再依赖本地 session cookie。 |
-| `GET /api/v1/datasets/categories` | 间接受影响。会读取当前 RuoYi token，用于查询 RuoYi 字典里的知识库分类。 |
-| `GET /api/v1/datasets/share/options` | 间接受影响。需要 RuoYi token 查询可共享的用户、角色、部门选项。 |
+| `GET /api/v1/users/me` | 当前用户来自 RAGFlow 本地影子用户，返回中包含 `ruoyiUserId`、`ruoyiRoles` 等信息。 |
+| `PATCH /api/v1/users/me` | 鉴权方式受影响，修改的仍是 RAGFlow 本地用户资料。RuoYi 模式下建议前端不要开放本地改密入口。 |
+| 所有 `@login_required` 接口 | 间接受影响。`current_user` 使用 RAGFlow 本地认证值定位，同时保留 RuoYi 用户快照字段供权限判断。 |
+| `GET /api/v1/datasets/categories` | 间接受影响。分类来源仍可来自 RuoYi 字典，但接口本身使用 RAGFlow 登录态鉴权。 |
+| `GET /api/v1/datasets/share/options` | 间接受影响。分享候选来自 RuoYi 用户、角色、部门目录，但接口本身使用 RAGFlow 登录态鉴权。 |
 
 主要涉及文件：
 
@@ -945,7 +946,7 @@ RuoYi /system/user/getInfo
 RAGFlow 匹配或创建内部用户
         |
         v
-返回 RuoYi token，并由 RAGFlow 后端在后续请求中解析和映射成本地影子用户
+返回 RAGFlow 本地登录凭证作为业务认证值，同时把 RuoYi 原始 token 放到 `ruoyi_access_token`，供需要联动 RuoYi 时使用
 ```
 
 ### 三、service_conf.yaml 配置方式
@@ -999,8 +1000,9 @@ Authorization: Bearer <ruoyi_token>
 6. RAGFlow 从 `getInfo` 返回结果中读取 `user`、`roles`、`permissions`、`dept` 等信息。
 7. RAGFlow 根据字段映射规则匹配或创建本系统内部用户。
 8. RAGFlow 更新本地影子用户的登录时间和本地访问标记。
-9. 当前落地版本返回 RuoYi `access_token` 给前端，前端后续访问 RAGFlow 知识库、聊天、文件等接口时继续携带该 token。
-10. RAGFlow 后端在 `@login_required` 链路中识别 RuoYi JWT，调用 RuoYi 用户信息接口并映射成本地 `current_user`。
+9. 当前落地版本返回 RAGFlow 本地 `access_token` 给前端，并把同一个值放入响应头 `Authorization`。
+10. RuoYi 原始 token 作为 `ruoyi_access_token` 返回，前端普通业务请求不依赖它。
+11. RAGFlow 后端在 `@login_required` 链路中使用本地登录态得到 `current_user`，再读取同步好的 RuoYi 角色、部门、权限快照做业务权限判断。
 
 ### 五、字段映射关系
 
@@ -1114,7 +1116,7 @@ RuoYi 登录改造完成后至少验证：
 4. 首次登录的新 RuoYi 用户，会在 RAGFlow 中创建内部用户。
 5. 已存在旧 RAGFlow 用户时，能通过 `idCard == sys_user.user_name` 命中旧用户，并补写 `ruoyi_user_id`。
 6. 旧用户登录后仍能看到原来的知识库、文件、聊天和 API Token。
-7. 当前落地版本中，前端后续业务接口继续携带 RuoYi token；RAGFlow 后端负责解析该 token 并映射成本地影子用户。
+7. 当前落地版本中，前端后续业务接口携带 RAGFlow 登录接口返回的本地 `access_token` / `Authorization`；RuoYi 原始 token 保存在 `ruoyi_access_token`，不作为普通 RAGFlow 业务接口主凭证。
 8. RuoYi 角色为 `common` 的用户进入系统后，能按普通用户权限使用 RAGFlow。
 9. RuoYi 角色为 `editor` 或 `admin` 的用户，能按特殊角色权限使用模型配置等能力。
 
@@ -1156,8 +1158,8 @@ RuoYi 用户身份
 3. RuoYi 返回 `access_token`。
 4. RAGFlow 使用该 token 调用 RuoYi `/system/user/getInfo`。
 5. RAGFlow 根据 `ruoyi_user_id` 或 `id_card` 找到或创建本地影子用户。
-6. 前端后续继续携带 RuoYi token 访问 RAGFlow。
-7. RAGFlow 在鉴权层解析 RuoYi token，并映射成本地 `current_user`。
+6. RAGFlow 返回本地 `access_token` 和响应头 `Authorization`，前端后续用它访问 RAGFlow。
+7. RuoYi 原始 token 放在 `ruoyi_access_token`，用于后续确实需要调用 RuoYi 的场景。
 
 关键点：
 
@@ -1289,3 +1291,154 @@ RAGFlow 原逻辑容易把“无知识库聊天”也带入 RAG Prompt，导致�
 6. 无知识库和有知识库聊天模式归一化。
 
 一句话总结：前端做体验控制，后端做最终规则；RuoYi 提供身份和组织来源，RAGFlow 根据这些身份信息决定模型、聊天、知识库和文档在企业内部如何可见、如何使用、如何回答。
+
+## 2026-07-14 补充：分离前端、统一认证登录态和文件名兼容
+
+### 一、代码位置再次确认
+
+当前工程已经不是单仓前后端都在 `ragflow-main` 的形态：
+
+| 部分 | 代码位置 |
+| --- | --- |
+| 前端 | `D:\code\workspace\kx-yjqw` |
+| 后端 | `D:\code\workspace\ragflow\ragflow-github\ragflow-main` |
+| 文档 | `D:\code\workspace\ragflow\ragflow-github\ragflow-main\docs\develop` |
+
+所以后续写前端更改记录时，要以 `kx-yjqw` 仓库为准；写后端更改记录时，才看 `ragflow-main/api`。
+
+### 二、统一认证和登录态的最终理解
+
+之前文档里有一处容易混淆：到底前端后续访问 RAGFlow 时携带 RuoYi token，还是携带 RAGFlow token。
+
+7 月 10 日后的当前落地逻辑是：
+
+1. 统一认证负责让用户进入企业身份体系。
+2. 前端拿统一认证 `code`，换 `userTokenId`，再拿统一认证用户信息。
+3. 前端把统一认证用户信息同步到 RuoYi 用户体系。
+4. 前端触发 RuoYi SSO 登录。
+5. RAGFlow 后端调用 RuoYi 登录和 `getInfo`，确认用户身份。
+6. RAGFlow 后端同步或创建本地影子用户。
+7. RAGFlow 后端返回本地 `access_token`，并写入响应头 `Authorization`。
+8. RuoYi 原始 token 放入 `ruoyi_access_token`。
+9. 前端后续访问 RAGFlow 知识库、聊天、文件、模型配置等业务接口时，使用 RAGFlow 本地登录态。
+
+一句话：RuoYi 是身份来源，RAGFlow 本地 token 是 RAGFlow 业务接口的主凭证。
+
+字段含义：
+
+| 字段 | 来源 | 用途 |
+| --- | --- | --- |
+| `code` | 统一认证回调 | 一次性授权码，用来换统一认证 token 信息。 |
+| `userTokenId` | 统一认证 `code2token` | 用来查询统一认证用户信息。 |
+| `idCard` | 统一认证用户信息 | 映射到 RuoYi `userName`，也是 RAGFlow 兼容旧用户的重要字段。 |
+| `access_token` | RAGFlow 登录响应 | RAGFlow 本地业务认证值。 |
+| `Authorization` | RAGFlow 登录响应头 | 与 `access_token` 同语义，前端登录态工具会读取它。 |
+| `ruoyi_access_token` | RuoYi 登录响应 | RuoYi 原始 token，只在需要继续调用 RuoYi 时使用。 |
+| `ruoyi_expires_in` | RuoYi 登录响应 | RuoYi token 的过期时间。 |
+| `ruoyi_user_id` | RuoYi 用户信息 | 绑定 RAGFlow 影子用户的稳定主键。 |
+| `ruoyi_roles` | RuoYi 用户信息 | 判断 `admin`、`editor`、`common` 等角色。 |
+| `ruoyi_permissions` | RuoYi 用户信息 | 判断上传、管理等细粒度权限。 |
+
+### 三、前端这一轮改动的逻辑
+
+前端这一轮的核心不是“换一个登录按钮”，而是把现场使用路径固定下来：
+
+| 改动 | 目的 |
+| --- | --- |
+| 证书优先登录 | 用户默认走统一认证，减少误入本地密码登录。 |
+| `/login#ty` 立即跳转 | 外部入口可以直接进入统一认证授权页。 |
+| 隐藏密码登录 | 保留调试入口，但不作为正式入口。 |
+| `VITE_SHOW_UNIFIED_AUTH_TEST_LOGIN` | 测试登录按钮只在明确开启时显示。 |
+| Chrome 86 polyfill | 兼容现场旧浏览器，避免白屏和样式异常。 |
+| 图片 fetch + blob URL | 跨网和鉴权环境下仍能显示聊天引用图片。 |
+| editor 上传权限 | RuoYi `editor` 角色可以维护知识库资料。 |
+| 只读知识库判断 | 被分享知识库只读，不能靠隐藏按钮代替后端权限。 |
+
+需要记住的前端权限判断：
+
+```text
+canUploadKnowledgeFiles(userInfo)
+  -> admin
+  -> editor
+  -> permissions 中包含 upload
+
+canWriteKnowledgeBase(dataset, currentTenantId)
+  -> 不是 readonly
+  -> 是 owner / self / tenant_id 命中当前用户
+```
+
+这两个条件经常一起出现：用户有上传能力，不代表可以修改别人的知识库；知识库是自己的，但用户角色没有上传能力，也不应展示上传入口。
+
+### 四、后端这一轮改动的逻辑
+
+后端这一轮的核心是把“展示文件名”和“存储对象 key”分开。
+
+旧逻辑容易出现的问题：
+
+1. `location` 直接等于原始文件名。
+2. 文件名太长时，数据库字段和索引保存失败。
+3. 文件名包含特殊字符时，对象存储路径不稳定。
+4. 文件移动时，展示名和存储路径互相牵连。
+
+新逻辑：
+
+```text
+用户看到的名字 -> name
+对象存储真实 key -> location
+location 由 doc_id / file_id 通过 storage_object_key 生成
+```
+
+字段关系：
+
+| 字段 | 正确理解 |
+| --- | --- |
+| `name` | 展示名，尽量保留用户上传时的原始文件名。 |
+| `location` | 存储 key，用来读写 MinIO、本地存储或其他对象存储。 |
+| `doc_id` | 文档业务 ID，可以作为生成 `location` 的种子。 |
+| `file_id` | 文件管理业务 ID，可以作为生成 `location` 的种子。 |
+| `storage_object_key()` | 把业务 ID 或路径种子转成稳定、安全、短的存储 key。 |
+
+这意味着以后排查文件问题时，要先问清楚：
+
+1. 用户界面上看到的文件名是什么，即 `name`。
+2. 对象存储里实际读取的 key 是什么，即 `location`。
+3. 这个文件是老数据还是新数据，老数据可能仍然存在 `location == name`。
+
+### 五、数据库迁移要点
+
+文件名长度从 `255` 放大到 `1000`，不是单纯改字段长度。
+
+原因是 MySQL 的索引 key 有长度限制，`varchar(1000)` 如果继续使用完整普通索引，可能迁移失败。
+
+当前处理方式：
+
+| 数据库 | 处理方式 |
+| --- | --- |
+| MySQL / OceanBase | 删除原普通索引，创建前缀索引，例如只索引前 255 字符。 |
+| PostgreSQL | 修改字段长度后保留普通索引。 |
+
+涉及字段：
+
+- `document.name`
+- `document.location`
+- `file.name`
+- `file.location`
+- `file_commit_item.old_name`
+- `file_commit_item.new_name`
+- `file_commit_item.old_location`
+- `file_commit_item.new_location`
+
+### 六、查漏补缺
+
+这次文档补充后，需要特别记住几个容易误解的点：
+
+1. 前端仓库是 `D:\code\workspace\kx-yjqw`，不是 `ragflow-main\web`。
+2. 普通 RAGFlow 业务请求主凭证是 RAGFlow 本地 `access_token`，不是 RuoYi token。
+3. `ruoyi_access_token` 不是没用，它用于需要继续调用 RuoYi 的场景，比如 RuoYi 登出或目录联动。
+4. `editor` 可以上传资料，但仍不能修改别人分享给自己的只读知识库。
+5. ACL viewer 可以看文档，但不能修改文档元数据。
+6. 文件的 `name` 和 `location` 不能再混用。
+7. 长文件名扩展涉及数据库迁移和索引策略，上线前必须确认迁移执行成功。
+8. Chrome 86 兼容是现场约束，不是单纯前端优化。
+
+一句话总结：这一轮改动把企业统一认证的用户入口、RAGFlow 自己的业务登录态、知识库维护权限、旧浏览器兼容、跨网图片展示和长文件名存储稳定性都串了起来；核心目标是让系统在现场环境里可登录、可维护、可展示、可长期保存数据。

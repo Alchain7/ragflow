@@ -13,13 +13,22 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
+import asyncio
 import logging
+import uuid
 
 from peewee import OperationalError
 from quart import g, request
 from common.constants import RetCode
 from api.apps import login_required, current_user
-from api.utils.api_utils import get_error_argument_result, get_error_data_result, get_json_result, get_result, add_tenant_id_to_kwargs
+from api.utils.api_utils import (
+    add_tenant_id_to_kwargs,
+    get_error_argument_result,
+    get_error_data_result,
+    get_integration_error_result,
+    get_json_result,
+    get_result,
+)
 from api.utils.pagination_utils import validate_rest_api_page_size
 from api.utils.validation_utils import (
     CreateDatasetReq,
@@ -42,6 +51,55 @@ def _current_ruoyi_token():
     if authorization[:7].lower() == "bearer ":
         return authorization.split(maxsplit=1)[1].strip()
     return authorization.strip()
+
+
+def _retrieval_request_id():
+    request_id = getattr(g, "retrieval_request_id", None)
+    if not request_id:
+        request_id = request.headers.get("X-Request-ID") or request.headers.get("X-Trace-ID") or uuid.uuid4().hex
+        g.retrieval_request_id = request_id
+    return str(request_id)
+
+
+def _retrieval_success(data):
+    response = get_result(data=data)
+    response.headers["X-Request-ID"] = _retrieval_request_id()
+    return response
+
+
+def _retrieval_error(code, error_code, message, http_status, retryable=False, request_id=None):
+    return get_integration_error_result(
+        code=code,
+        error_code=error_code,
+        message=message,
+        http_status=http_status,
+        retryable=retryable,
+        request_id=request_id or _retrieval_request_id(),
+    )
+
+
+def _retrieval_service_error(message, request_id=None):
+    mappings = {
+        "NO_ACCESSIBLE_DATASET": (40301, "NO_ACCESSIBLE_DATASET", "当前用户没有可检索的知识库", 403, False),
+        "Datasets not found!": (40401, "DATASET_NOT_FOUND", "知识库不存在或已被删除", 404, False),
+        "Invalid search_id": (40402, "SEARCH_CONFIG_NOT_FOUND", "检索配置不存在", 404, False),
+        "Datasets use different embedding models.": (40002, "EMBEDDING_MODEL_MISMATCH", "多个知识库的向量模型不一致", 400, False),
+    }
+    values = mappings.get(str(message))
+    if values:
+        return _retrieval_error(*values, request_id=request_id)
+    return _retrieval_error(50301, "SERVICE_UNAVAILABLE", "检索服务暂时不可用", 503, True, request_id=request_id)
+
+
+def _retrieval_exception_error(error, request_id=None):
+    message = str(error).lower()
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)) or "timeout" in message or "timed out" in message:
+        return _retrieval_error(50401, "RETRIEVAL_TIMEOUT", "检索超时", 504, True, request_id=request_id)
+    if "429" in message or "rate limit" in message or "too many requests" in message:
+        return _retrieval_error(42901, "RATE_LIMITED", "检索请求过于频繁", 429, True, request_id=request_id)
+    if "not_found" in message or "index_not_found" in message or "index is not ready" in message:
+        return _retrieval_error(50302, "INDEX_NOT_READY", "知识库索引尚未完成", 503, True, request_id=request_id)
+    return _retrieval_error(50301, "SERVICE_UNAVAILABLE", "检索服务暂时不可用", 503, True, request_id=request_id)
 
 
 @manager.route("/datasets/tags/aggregation", methods=["GET"])  # noqa: F821
@@ -558,33 +616,37 @@ async def rename_tag(tenant_id, dataset_id):
 
 
 @manager.route("/datasets/search", methods=["POST"])  # noqa: F821
-@login_required
+@login_required(integration_errors=True)
 @add_tenant_id_to_kwargs
 async def search_datasets(tenant_id):
-    """Search (retrieval test) across multiple datasets.
+    """Production retrieval across the caller's accessible dataset intersection.
 
     POST /api/v1/datasets/search
     JSON body: {"dataset_ids": list[str] (required), "question": str (required), "doc_ids": list[str], "top_k": int, "page": int, "size": int,
                "similarity_threshold": float, "vector_similarity_weight": float, "use_kg": bool,
-               "cross_languages": list[str], "keyword": bool, "meta_data_filter": dict}
-    Success: {"code": 0, "data": {"chunks": [...], "total": int, "labels": [...]}}
-    Errors: ARGUMENT_ERROR (101) for invalid payload; DATA_ERROR (102) for access denied or internal errors.
+               "cross_languages": list[str], "keyword": bool, "meta_data_filter": dict, "debug": bool}
+    Success: {"code": 0, "data": {"chunks": [...], "total": int, "doc_aggs": [...], "labels": [...], "access": {...}}}
+    Inaccessible datasets are filtered; an empty intersection returns NO_ACCESSIBLE_DATASET.
     """
     req, err = await validate_and_parse_json_request(request, SearchDatasetsReq)
     if err is not None:
-        return get_error_argument_result(err)
-    success, result = await dataset_api_service.search_datasets(tenant_id, req)
-    if success:
-        return get_result(data=result)
-    else:
-        return get_error_data_result(message=result)
+        return _retrieval_error(40001, "INVALID_REQUEST", err, 400, False)
+    try:
+        success, result = await dataset_api_service.search_datasets(tenant_id, req)
+        if success:
+            return _retrieval_success(result)
+        return _retrieval_service_error(result)
+    except Exception as e:
+        request_id = _retrieval_request_id()
+        logging.exception("Multi-dataset retrieval failed: request_id=%s", request_id)
+        return _retrieval_exception_error(e, request_id=request_id)
 
 
 @manager.route("/datasets/<dataset_id>/search", methods=["POST"])  # noqa: F821
-@login_required
+@login_required(integration_errors=True)
 @add_tenant_id_to_kwargs
 async def search(tenant_id, dataset_id):
-    """Search (retrieval test) within a dataset.
+    """Search within one accessible dataset using the production retrieval contract.
 
     POST /api/v1/datasets/<dataset_id>/search
     JSON body: {"question": str (required), "doc_ids": list[str], "top_k": int, "page": int, "size": int,
@@ -595,19 +657,17 @@ async def search(tenant_id, dataset_id):
     """
     req, err = await validate_and_parse_json_request(request, SearchDatasetReq)
     if err is not None:
-        return get_error_argument_result(err)
+        return _retrieval_error(40001, "INVALID_REQUEST", err, 400, False)
     req['dataset_ids'] = [dataset_id]
     try:
         success, result = await dataset_api_service.search_datasets(tenant_id, req)
         if success:
-            return get_result(data=result)
-        else:
-            return get_error_data_result(message=result)
+            return _retrieval_success(result)
+        return _retrieval_service_error(result)
     except Exception as e:
-        logging.exception(e)
-        if "not_found" in str(e):
-            return get_error_data_result(message="No chunk found! Check the chunk status please!")
-        return get_error_data_result(message="Internal server error")
+        request_id = _retrieval_request_id()
+        logging.exception("Single-dataset retrieval failed: request_id=%s", request_id)
+        return _retrieval_exception_error(e, request_id=request_id)
 
 
 @manager.route("/datasets/<dataset_id>/graph", methods=["GET"])  # noqa: F821

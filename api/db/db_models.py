@@ -288,10 +288,10 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
         return None
 
     def _handle_connection_loss(self):
-        # self.close_all()
-        # self.connect()
         try:
-            self.close()
+            # Remove the broken socket from Peewee's pool instead of returning
+            # it to the idle queue where it can be borrowed again.
+            self.manual_close()
         except Exception:
             pass
         try:
@@ -366,7 +366,7 @@ class RetryingPooledPostgresqlDatabase(PooledPostgresqlDatabase):
 
     def _handle_connection_loss(self):
         try:
-            self.close()
+            self.manual_close()
         except Exception:
             pass
         try:
@@ -442,7 +442,7 @@ class RetryingPooledOceanBaseDatabase(PooledMySQLDatabase):
 
     def _handle_connection_loss(self):
         try:
-            self.close()
+            self.manual_close()
         except Exception:
             pass
         try:
@@ -966,8 +966,8 @@ class Document(DataBaseModel):
     created_by = CharField(max_length=32, null=False, help_text="who created it", index=True)
     department_id = CharField(max_length=64, null=True, help_text="RuoYi department ID at upload time", index=True)
     department_name = CharField(max_length=128, null=True, help_text="RuoYi department name at upload time")
-    name = CharField(max_length=255, null=True, help_text="file name", index=True)
-    location = CharField(max_length=255, null=True, help_text="where dose it store", index=True)
+    name = CharField(max_length=1000, null=True, help_text="file name", index=False)
+    location = CharField(max_length=1000, null=True, help_text="where dose it store", index=False)
     size = BigIntegerField(default=0, index=True)
     token_num = IntegerField(default=0, index=True)
     chunk_num = IntegerField(default=0, index=True)
@@ -991,8 +991,8 @@ class File(DataBaseModel):
     parent_id = CharField(max_length=32, null=False, help_text="parent folder id", index=True)
     tenant_id = CharField(max_length=32, null=False, help_text="tenant id", index=True)
     created_by = CharField(max_length=32, null=False, help_text="who created it", index=True)
-    name = CharField(max_length=255, null=False, help_text="file name or folder name", index=True)
-    location = CharField(max_length=255, null=True, help_text="where dose it store", index=True)
+    name = CharField(max_length=1000, null=False, help_text="file name or folder name", index=False)
+    location = CharField(max_length=1000, null=True, help_text="where dose it store", index=False)
     size = BigIntegerField(default=0, index=True)
     type = CharField(max_length=32, null=False, help_text="file extension", index=True)
     source_type = CharField(max_length=128, null=False, default="", help_text="where dose this document come from", index=True)
@@ -1030,10 +1030,10 @@ class FileCommitItem(DataBaseModel):
     operation = CharField(max_length=16, null=False, help_text="add / modify / delete / rename", index=True)
     old_hash = CharField(max_length=64, null=True, help_text="old content hash", index=True)
     new_hash = CharField(max_length=64, null=True, help_text="new content hash", index=True)
-    old_location = CharField(max_length=255, null=True, help_text="old storage location")
-    new_location = CharField(max_length=255, null=True, help_text="new storage location")
-    old_name = CharField(max_length=255, null=True, help_text="old file name (for rename)")
-    new_name = CharField(max_length=255, null=True, help_text="new file name (for rename)")
+    old_location = CharField(max_length=1000, null=True, help_text="old storage location")
+    new_location = CharField(max_length=1000, null=True, help_text="new storage location")
+    old_name = CharField(max_length=1000, null=True, help_text="old file name (for rename)")
+    new_name = CharField(max_length=1000, null=True, help_text="new file name (for rename)")
 
     class Meta:
         db_table = "file_commit_item"
@@ -1537,6 +1537,91 @@ def alter_db_column_type(migrator, table_name, column_name, new_column_type):
         logging.critical(f"Failed to alter {settings.DATABASE_TYPE.upper()}.{table_name} column {column_name} type, error: {ex}")
         pass
 
+
+def migrate_widen_indexed_varchar(migrator, table_name, column_name, new_column_type, prefix_length=255):
+    """Widen an indexed VARCHAR without exceeding MySQL's index key limit."""
+    database_type = settings.DATABASE_TYPE.upper()
+    target_length = new_column_type.max_length
+    index_name = f"idx_{table_name}_{column_name}_prefix"
+
+    try:
+        if database_type == "POSTGRES":
+            cursor = DB.execute_sql(
+                """
+                SELECT character_maximum_length
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = %s
+                  AND column_name = %s
+                """,
+                (table_name, column_name),
+            )
+            row = cursor.fetchone()
+            if not row:
+                raise RuntimeError(f"Column {table_name}.{column_name} does not exist")
+            if row[0] != target_length:
+                migrate(migrator.alter_column_type(table_name, column_name, new_column_type))
+            DB.execute_sql(
+                f'CREATE INDEX IF NOT EXISTS "{index_name}" ON "{table_name}" ("{column_name}")'
+            )
+            return
+
+        cursor = DB.execute_sql(
+            """
+            SELECT character_maximum_length
+            FROM information_schema.columns
+            WHERE table_schema = DATABASE()
+              AND table_name = %s
+              AND column_name = %s
+            """,
+            (table_name, column_name),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise RuntimeError(f"Column {table_name}.{column_name} does not exist")
+        current_length = row[0]
+
+        cursor = DB.execute_sql(
+            """
+            SELECT s.index_name, s.non_unique, s.sub_part,
+                   (SELECT COUNT(*)
+                      FROM information_schema.statistics i
+                     WHERE i.table_schema = s.table_schema
+                       AND i.table_name = s.table_name
+                       AND i.index_name = s.index_name) AS column_count
+            FROM information_schema.statistics s
+            WHERE s.table_schema = DATABASE()
+              AND s.table_name = %s
+              AND s.column_name = %s
+              AND s.index_name <> 'PRIMARY'
+            """,
+            (table_name, column_name),
+        )
+        indexes = cursor.fetchall()
+        has_usable_index = False
+        for existing_name, non_unique, sub_part, column_count in indexes:
+            if non_unique != 1 or column_count != 1:
+                raise RuntimeError(
+                    f"Cannot automatically replace unique or composite index {existing_name} "
+                    f"on {table_name}.{column_name}"
+                )
+            if sub_part is not None and sub_part <= prefix_length and not has_usable_index:
+                has_usable_index = True
+                continue
+            DB.execute_sql(f"ALTER TABLE `{table_name}` DROP INDEX `{existing_name}`")
+
+        if current_length != target_length:
+            migrate(migrator.alter_column_type(table_name, column_name, new_column_type))
+
+        if not has_usable_index:
+            DB.execute_sql(
+                f"CREATE INDEX `{index_name}` ON `{table_name}` (`{column_name}`({prefix_length}))"
+            )
+    except Exception as ex:
+        raise RuntimeError(
+            f"Failed to widen indexed column {database_type}.{table_name}.{column_name}: {ex}"
+        ) from ex
+
 def alter_db_rename_column(migrator, table_name, old_column_name, new_column_name):
     try:
         migrate(migrator.rename_column(table_name, old_column_name, new_column_name))
@@ -1937,6 +2022,14 @@ def migrate_db():
     alter_db_add_column(migrator, "api_4_conversation", "version_title", CharField(max_length=255, null=True, help_text="canvas version title when session created", index=False))
     alter_db_column_type(migrator, "document", "size", BigIntegerField(default=0, index=True))
     alter_db_column_type(migrator, "file", "size", BigIntegerField(default=0, index=True))
+    migrate_widen_indexed_varchar(migrator, "document", "name", CharField(max_length=1000, null=True, help_text="file name"))
+    migrate_widen_indexed_varchar(migrator, "document", "location", CharField(max_length=1000, null=True, help_text="where dose it store"))
+    migrate_widen_indexed_varchar(migrator, "file", "name", CharField(max_length=1000, null=False, help_text="file name or folder name"))
+    migrate_widen_indexed_varchar(migrator, "file", "location", CharField(max_length=1000, null=True, help_text="where dose it store"))
+    alter_db_column_type(migrator, "file_commit_item", "old_location", CharField(max_length=1000, null=True, help_text="old storage location"))
+    alter_db_column_type(migrator, "file_commit_item", "new_location", CharField(max_length=1000, null=True, help_text="new storage location"))
+    alter_db_column_type(migrator, "file_commit_item", "old_name", CharField(max_length=1000, null=True, help_text="old file name (for rename)"))
+    alter_db_column_type(migrator, "file_commit_item", "new_name", CharField(max_length=1000, null=True, help_text="new file name (for rename)"))
     alter_db_add_column(migrator, "tenant", "ocr_id", CharField(max_length=128, null=True, help_text="default ocr model ID", index=True))
     # Drop both the explicit "idx_*" name from later migrations AND the
     # Peewee-auto-derived "<table-as-classname>_<col1>_<col2>" name from the

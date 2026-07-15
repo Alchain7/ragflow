@@ -26,6 +26,7 @@ from common.constants import StatusEnum, RetCode
 from api.db.db_models import close_connection, APIToken
 from api.db.services import UserService
 from api.apps.services.ruoyi_auth_service import (
+    RuoyiAuthError,
     has_jwt_shape,
     is_ruoyi_auth_enabled,
     resolve_ruoyi_user_from_token,
@@ -39,7 +40,7 @@ from werkzeug.exceptions import Unauthorized as WerkzeugUnauthorized
 from quart_schema import QuartSchema
 from common import settings
 from common.nltk_utils import configure_nltk_data_path
-from api.utils.api_utils import server_error_response, get_json_result
+from api.utils.api_utils import get_integration_error_result, server_error_response, get_json_result
 from api.constants import API_VERSION
 from common.exceptions import ModelException
 from common.misc_utils import get_uuid
@@ -117,6 +118,16 @@ def _normalize_auth_types(auth_types=None):
     return {str(auth_types).upper()}
 
 
+def _resolve_exchange_token_user(token):
+    """Resolve an exchange token without initializing Redis during app imports."""
+    from api.apps.services.ruoyi_exchange_token_service import ExchangeTokenError, resolve_exchange_token
+
+    try:
+        return resolve_exchange_token(token), None
+    except ExchangeTokenError as error:
+        return None, error
+
+
 def _load_user_from_session():
     """Resolve the current user from the session cookie set by ``login_user()``.
 
@@ -180,6 +191,7 @@ def _load_user(auth_types=None):
 
     g.user = None
     g.auth_type = None
+    g.auth_error_code = None
     g.auth_error_message = None
 
     # Try Beta token
@@ -199,6 +211,18 @@ def _load_user(auth_types=None):
 
     # Try JWT decoding
     if AUTH_JWT in auth_types:
+        exchange_user, exchange_error = _resolve_exchange_token_user(auth_token)
+        if exchange_error is not None:
+            logging.warning("load_user from exchange token failed: %s", exchange_error)
+            g.auth_error_code = exchange_error.error_code
+            g.auth_error_message = str(exchange_error)
+            return None
+        if exchange_user is not None:
+            g.auth_type = AUTH_JWT
+            g.user = exchange_user
+            g.exchange_token = auth_token
+            return exchange_user
+
         if is_ruoyi_auth_enabled() and has_jwt_shape(auth_token):
             try:
                 user, ruoyi_payload = resolve_ruoyi_user_from_token(auth_token)
@@ -209,6 +233,23 @@ def _load_user(auth_types=None):
                 return user
             except Exception as e_ruoyi:
                 logging.warning(f"load_user from ruoyi token got exception {e_ruoyi}")
+                error_text = str(e_ruoyi).lower()
+                is_disabled_user = any(marker in error_text for marker in ("disabled", "locked", "禁用", "停用", "锁定"))
+                is_explicit_auth_rejection = isinstance(e_ruoyi, RuoyiAuthError) and (
+                    "http 401" in error_text
+                    or "http 403" in error_text
+                    or "authentication failed" in error_text
+                    or ("token" in error_text and ("invalid" in error_text or "expired" in error_text))
+                )
+                if is_disabled_user:
+                    g.auth_error_code = "USER_DISABLED"
+                    g.auth_error_message = "The RuoYi user is disabled"
+                elif is_explicit_auth_rejection:
+                    g.auth_error_code = "INVALID_TOKEN"
+                    g.auth_error_message = "The RuoYi token is invalid or expired"
+                else:
+                    g.auth_error_code = "SERVICE_UNAVAILABLE"
+                    g.auth_error_message = "The RuoYi authentication service is temporarily unavailable"
 
         try:
             jwt = Serializer(secret_key=settings.get_secret_key())
@@ -259,7 +300,7 @@ def _load_user(auth_types=None):
 current_user = LocalProxy(_load_user)
 
 
-def login_required(func: Callable[P, Awaitable[T]] = None, auth_types=None) -> Callable[P, Awaitable[T]]:
+def login_required(func: Callable[P, Awaitable[T]] = None, auth_types=None, integration_errors: bool = False) -> Callable[P, Awaitable[T]]:
     """A decorator to restrict route access to authenticated users.
 
     This should be used to wrap a route handler (or view function) to
@@ -292,6 +333,25 @@ def login_required(func: Callable[P, Awaitable[T]] = None, auth_types=None) -> C
                     request.path,
                 )
             if not user:  # or not session.get("_user_id"):
+                if integration_errors:
+                    error_code = getattr(g, "auth_error_code", None) or "INVALID_TOKEN"
+                    if error_code == "SERVICE_UNAVAILABLE":
+                        return get_integration_error_result(
+                            code=50301,
+                            error_code=error_code,
+                            message=getattr(g, "auth_error_message", None)
+                            or "Authentication service is temporarily unavailable",
+                            http_status=503,
+                            retryable=True,
+                        )
+                    business_code = 40102 if error_code == "TOKEN_EXPIRED" else 40103 if error_code == "USER_DISABLED" else 40101
+                    return get_integration_error_result(
+                        code=business_code,
+                        error_code=error_code,
+                        message=getattr(g, "auth_error_message", None) or "Authorization is not valid",
+                        http_status=401,
+                        retryable=False,
+                    )
                 if _normalize_auth_types(auth_types) == {AUTH_BETA}:
                     return get_json_result(
                         code=RetCode.DATA_ERROR,

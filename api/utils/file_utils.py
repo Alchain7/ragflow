@@ -17,6 +17,7 @@
 
 # Standard library imports
 import base64
+import hashlib
 import os
 import re
 import shutil
@@ -43,6 +44,16 @@ if LOCK_KEY_pdfplumber not in sys.modules:
     sys.modules[LOCK_KEY_pdfplumber] = threading.Lock()
 
 
+def storage_object_key(object_id) -> str:
+    """Return a short deterministic key that is independent of the display filename."""
+    value = str(object_id).strip()
+    if not value:
+        raise ValueError("Storage object ID cannot be empty")
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        return value
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 def _normalize_filename_for_type(filename):
     """Extract a safe basename for type detection. Returns (normalized_str, True) or ("", False)."""
     if filename is None:
@@ -50,7 +61,7 @@ def _normalize_filename_for_type(filename):
     if not isinstance(filename, str):
         return "", False
     base = os.path.basename(filename).strip()
-    if not base or len(base) > FILE_NAME_LEN_LIMIT:
+    if not base or len(base.encode("utf-8")) > FILE_NAME_LEN_LIMIT:
         return "", False
     return base.lower(), True
 

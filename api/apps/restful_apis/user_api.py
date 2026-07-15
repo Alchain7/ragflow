@@ -22,11 +22,16 @@ import time
 from datetime import datetime
 import base64
 
-from quart import make_response, redirect, request, session
+from quart import g, make_response, redirect, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from api.apps.auth import get_auth_client
 from api.apps.services.ruoyi_auth_service import RuoyiAuthError, get_ruoyi_auth_client, is_ruoyi_auth_enabled
+from api.apps.services.ruoyi_exchange_token_service import (
+    ExchangeTokenError,
+    issue_exchange_token,
+    revoke_exchange_token,
+)
 from api.apps.services.ruoyi_user_sync_service import RuoyiIdentityConflictError, sync_ruoyi_user_info
 from api.db import FileType, UserTenantRole
 from api.db.services.file_service import FileService
@@ -38,6 +43,7 @@ from common.user_identity import build_internal_email, pick_user_identity
 from common.connection_utils import construct_response
 from api.utils.api_utils import (
     get_data_error_result,
+    get_integration_error_result,
     get_json_result,
     get_request_json,
     server_error_response,
@@ -46,7 +52,7 @@ from api.utils.api_utils import (
 from api.utils.nickname_validation import validate_nickname
 from api.utils.crypt import decrypt
 from rag.utils.redis_conn import REDIS_CONN
-from api.apps import login_required, current_user, login_user, logout_user
+from api.apps import AUTH_JWT, login_required, current_user, login_user, logout_user
 from api.utils.web_utils import (
     send_email_html,
     OTP_LENGTH,
@@ -266,6 +272,46 @@ async def login():
         )
 
 
+@manager.route("/auth/token/exchange", methods=["POST"])  # noqa: F821
+@login_required(auth_types=[AUTH_JWT], integration_errors=True)
+async def exchange_ruoyi_token():
+    """Exchange an authenticated RuoYi bearer token for a short-lived RAGFlow token."""
+    if not is_ruoyi_auth_enabled() or not getattr(g, "ruoyi_token", None):
+        return get_integration_error_result(
+            code=40101,
+            error_code="INVALID_TOKEN",
+            message="A valid RuoYi bearer token is required",
+            http_status=401,
+            retryable=False,
+        )
+    if getattr(current_user, "is_active", "1") == "0":
+        return get_integration_error_result(
+            code=40103,
+            error_code="USER_DISABLED",
+            message="The RAGFlow user is disabled",
+            http_status=401,
+            retryable=False,
+        )
+    try:
+        issued_token = issue_exchange_token(current_user)
+    except ExchangeTokenError:
+        logging.exception("Failed to issue RAGFlow exchange token")
+        return get_integration_error_result(
+            code=50301,
+            error_code="SERVICE_UNAVAILABLE",
+            message="Token exchange service is temporarily unavailable",
+            http_status=503,
+            retryable=True,
+        )
+    data = {
+        "access_token": issued_token.access_token,
+        "token_type": "Bearer",
+        "expires_in": issued_token.expires_in,
+        "ruoyi_user_id": str(getattr(current_user, "ruoyi_user_id", "") or ""),
+    }
+    return await construct_response(data=data, auth=issued_token.access_token, message="Token exchanged successfully.")
+
+
 @manager.route("/auth/login/channels", methods=["GET"])  # noqa: F821
 async def get_login_channels():
     """
@@ -414,6 +460,12 @@ async def log_out():
     """
     user = current_user._get_current_object() if hasattr(current_user, "_get_current_object") else current_user
     user_id = user.id
+    exchange_token = getattr(g, "exchange_token", None)
+    if exchange_token:
+        revoke_exchange_token(exchange_token)
+        logout_user()
+        logging.info("Logout: revoked exchange token for user_id=%s", user_id)
+        return get_json_result(data=True)
     if is_ruoyi_auth_enabled():
         ruoyi_token = _get_authorization_token()
         if ruoyi_token:

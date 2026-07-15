@@ -23,7 +23,7 @@ from api.db.services import duplicate_name
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
-from api.utils.file_utils import filename_type
+from api.utils.file_utils import filename_type, storage_object_key
 from common import settings
 from common.constants import FileSource
 from common.misc_utils import get_uuid, thread_pool_exec
@@ -78,7 +78,8 @@ async def upload_file(tenant_id: str, pf_id: str, file_objs: list):
             )
 
         filetype = filename_type(file_obj_names[file_len - 1])
-        location = file_obj_names[file_len - 1]
+        file_id = get_uuid()
+        location = storage_object_key(file_id)
         while await thread_pool_exec(settings.STORAGE_IMPL.obj_exist, last_folder.id, location):
             location += "_"
         blob = await thread_pool_exec(file_obj.read)
@@ -87,7 +88,7 @@ async def upload_file(tenant_id: str, pf_id: str, file_objs: list):
         )
         await thread_pool_exec(settings.STORAGE_IMPL.put, last_folder.id, location, blob)
         file_data = {
-            "id": get_uuid(),
+            "id": file_id,
             "parent_id": last_folder.id,
             "tenant_id": tenant_id,
             "created_by": tenant_id,
@@ -564,7 +565,7 @@ async def move_files(uid: str, src_file_ids: list, dest_file_id: str = None, new
         updates = {}
 
         if need_storage_move:
-            new_location = effective_name
+            new_location = storage_object_key(source_file_entry.id)
             while settings.STORAGE_IMPL.obj_exist(dest_folder_entry.id, new_location):
                 new_location += "_"
             try:

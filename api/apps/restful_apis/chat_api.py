@@ -1316,11 +1316,17 @@ async def session_completion(chat_id_in_arg=""):
     chat_id = chat_id or chat_id_in_arg
     session_id = req.pop("session_id", "") or req.pop("conversation_id", "") or ""
     chat_model_id = req.pop("llm_id", "")
+    has_runtime_dataset_selection = "dataset_ids" in req
+    runtime_dataset_ids = req.pop("dataset_ids", None)
 
     chat_model_config = pop_generation_config(req)
 
     try:
         conv = None
+        if has_runtime_dataset_selection:
+            runtime_dataset_ids = await _validate_dataset_ids(runtime_dataset_ids, current_user.id)
+            if isinstance(runtime_dataset_ids, str):
+                return get_data_error_result(message=runtime_dataset_ids)
         if session_id and not chat_id:
             return get_data_error_result(message="`chat_id` is required when `session_id` is provided.")
 
@@ -1335,6 +1341,13 @@ async def session_completion(chat_id_in_arg=""):
             if not e:
                 return get_data_error_result(message="Chat not found!")
             dia = chat_config_service.apply_effective_config_to_dialog(current_user, dia)
+            if has_runtime_dataset_selection:
+                dia.kb_ids = runtime_dataset_ids
+                dia.prompt_config = normalize_prompt_config_for_kb_mode(
+                    dia.prompt_config,
+                    bool(runtime_dataset_ids),
+                    rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
+                )
             if session_id:
                 e, conv = await thread_pool_exec(ConversationService.get_by_id, session_id)
                 if not e:
@@ -1362,6 +1375,13 @@ async def session_completion(chat_id_in_arg=""):
         else:
             dia = _build_default_completion_dialog()
             dia = chat_config_service.apply_effective_config_to_dialog(current_user, dia)
+            if has_runtime_dataset_selection:
+                dia.kb_ids = runtime_dataset_ids
+                dia.prompt_config = normalize_prompt_config_for_kb_mode(
+                    dia.prompt_config,
+                    bool(runtime_dataset_ids),
+                    rag_system_prompt=_DEFAULT_PROMPT_CONFIG["system"],
+                )
 
         req.pop("messages", None)
         req.pop("question", None)

@@ -15,6 +15,7 @@
 #
 import logging
 import json
+import math
 import os
 import re
 
@@ -83,6 +84,107 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
         data["source_label"] = f"{shared_by_name}分享"
         data["shared_by"] = {"id": owner_id, "name": shared_by_name}
     return data
+
+
+def _resolve_accessible_dataset_ids(dataset_ids: list[str], user_id: str) -> tuple[list[str], list[str]]:
+    requested = list(dict.fromkeys(str(dataset_id).strip() for dataset_id in dataset_ids if str(dataset_id).strip()))
+    accessible = [dataset_id for dataset_id in requested if KnowledgebaseService.accessible(dataset_id, user_id)]
+    accessible_set = set(accessible)
+    return accessible, [dataset_id for dataset_id in requested if dataset_id not in accessible_set]
+
+
+def _get_acl_doc_ids(kb_ids: list[str], user_id: str, requested_doc_ids: list[str] | None = None) -> list[str] | None:
+    allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(kb_ids, user_id)
+    return KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, requested_doc_ids)
+
+
+def _as_response_array(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return list(value)
+    if isinstance(value, (tuple, set)):
+        return list(value)
+    return [value]
+
+
+def _normalize_search_result(ranks: dict, kbs: list, size: int) -> dict:
+    """Add the stable Dify-facing fields while retaining RAGFlow's native fields."""
+    from api.db.services.doc_metadata_service import DocMetadataService
+
+    kb_names = {
+        str(getattr(kb, "id")): getattr(kb, "name", "")
+        for kb in kbs
+        if getattr(kb, "id", None)
+    }
+    doc_ids_by_kb: dict[str, list[str]] = {}
+    for chunk in ranks.get("chunks") or []:
+        kb_id = str(chunk.get("dataset_id") or chunk.get("kb_id") or "")
+        doc_id = str(chunk.get("document_id") or chunk.get("doc_id") or "")
+        if kb_id and doc_id:
+            doc_ids_by_kb.setdefault(kb_id, []).append(doc_id)
+
+    metadata_by_doc: dict[str, dict] = {}
+    for kb_id, doc_ids in doc_ids_by_kb.items():
+        metadata_by_doc.update(DocMetadataService.get_metadata_for_documents(list(dict.fromkeys(doc_ids)), kb_id))
+
+    normalized_by_key = {}
+    for index, chunk in enumerate(ranks.get("chunks") or []):
+        kb_id = str(chunk.get("dataset_id") or chunk.get("kb_id") or "")
+        doc_id = str(chunk.get("document_id") or chunk.get("doc_id") or "")
+        chunk_id = str(chunk.get("id") or chunk.get("chunk_id") or f"{kb_id or 'chunk'}:{doc_id or 'unknown'}:{index}")
+        dedupe_key = chunk_id
+        raw_score = chunk.get("score", chunk.get("similarity", 0.0))
+        try:
+            score = float(raw_score)
+            if not math.isfinite(score):
+                score = 0.0
+        except (TypeError, ValueError):
+            score = 0.0
+        score = max(0.0, min(1.0, score))
+
+        image_ids = chunk.get("image_ids")
+        if image_ids is None:
+            image_id = chunk.get("image_id") or chunk.get("img_id")
+            image_ids = [image_id] if image_id else []
+        elif not isinstance(image_ids, list):
+            image_ids = [image_ids]
+        image_ids = [image_id for image_id in image_ids if image_id]
+
+        metadata = chunk.get("metadata") or chunk.get("meta_fields") or metadata_by_doc.get(doc_id, {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        positions = chunk.get("positions") or chunk.get("position_int") or []
+        if not isinstance(positions, list):
+            positions = list(positions) if isinstance(positions, tuple) else [positions]
+
+        chunk.update(
+            {
+                "id": chunk_id,
+                "dataset_id": kb_id,
+                "dataset_name": kb_names.get(kb_id, ""),
+                "document_id": doc_id,
+                "document_name": chunk.get("document_name") or chunk.get("docnm_kwd") or "",
+                "content": chunk.get("content") or chunk.get("content_with_weight") or "",
+                "score": score,
+                "metadata": metadata,
+                "positions": positions,
+                "image_ids": image_ids,
+            }
+        )
+        previous = normalized_by_key.get(dedupe_key)
+        if previous is None or chunk["score"] > previous["score"]:
+            normalized_by_key[dedupe_key] = chunk
+
+    normalized = list(normalized_by_key.values())
+    normalized.sort(key=lambda item: item["score"], reverse=True)
+    ranks["chunks"] = normalized[:size]
+    ranks["total"] = len(ranks["chunks"])
+    ranks["doc_aggs"] = _as_response_array(ranks.get("doc_aggs"))
+    ranks["labels"] = _as_response_array(ranks.get("labels"))
+    return ranks
 
 
 async def create_dataset(tenant_id: str, req: dict, user=None):
@@ -832,11 +934,11 @@ def list_tags(dataset_id: str, tenant_id: str):
     if not KnowledgebaseService.accessible(dataset_id, tenant_id):
         return False, "No authorization."
 
-    tenants = UserTenantService.get_tenants_by_user_id(tenant_id)
-    tags = []
-    for tenant in tenants:
-        tags += settings.retriever.all_tags(tenant["tenant_id"], [dataset_id])
-    return True, tags
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return False, "Invalid Dataset ID"
+    doc_ids = _get_acl_doc_ids([dataset_id], tenant_id)
+    return True, settings.retriever.all_tags(kb.tenant_id, [dataset_id], doc_ids=doc_ids)
 
 
 def aggregate_tags(dataset_ids: list[str], tenant_id: str):
@@ -863,7 +965,8 @@ def aggregate_tags(dataset_ids: list[str], tenant_id: str):
 
     merged = {}
     for kb_tenant_id, kb_ids in dataset_ids_by_tenant.items():
-        for tag, count in settings.retriever.all_tags(kb_tenant_id, kb_ids):
+        doc_ids = _get_acl_doc_ids(kb_ids, tenant_id)
+        for tag, count in settings.retriever.all_tags(kb_tenant_id, kb_ids, doc_ids=doc_ids):
             merged[tag] = merged.get(tag, 0) + count
 
     return True, [{"value": tag, "count": count} for tag, count in merged.items()]
@@ -886,7 +989,8 @@ def get_flattened_metadata(dataset_ids: list[str], tenant_id: str):
 
     from api.db.services.doc_metadata_service import DocMetadataService
 
-    return True, DocMetadataService.get_flatted_meta_by_kbs(dataset_ids)
+    doc_ids = _get_acl_doc_ids(dataset_ids, tenant_id)
+    return True, DocMetadataService.get_flatted_meta_by_kbs(dataset_ids, doc_ids=doc_ids)
 
 
 def get_auto_metadata(dataset_id: str, tenant_id: str):
@@ -1214,7 +1318,7 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
 
     if doc_ids is not None and not isinstance(doc_ids, list):
         return False, "`doc_ids` should be a list"
-    local_doc_ids = list(doc_ids) if doc_ids else []
+    local_doc_ids = _get_acl_doc_ids([dataset_id], tenant_id, doc_ids)
 
     meta_data_filter = {}
     search_id = req.get("search_id", "")
@@ -1263,8 +1367,9 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
             chat_mdl,
             local_doc_ids,
             kb_ids=[dataset_id],
-            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs([dataset_id]),
+            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs([dataset_id], doc_ids=_get_acl_doc_ids([dataset_id], tenant_id)),
         )
+        local_doc_ids = _get_acl_doc_ids([dataset_id], tenant_id, local_doc_ids)
 
     tenant_ids = [kb.tenant_id]
 
@@ -1321,7 +1426,7 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
         c.pop("vector", None)
     ranks["labels"] = labels
 
-    return True, ranks
+    return True, _normalize_search_result(ranks, [kb], size)
 
 
 def check_embedding(dataset_id: str, tenant_id: str, req: dict):
@@ -1541,7 +1646,8 @@ async def search_datasets(tenant_id: str, req: dict):
     from rag.app.tag import label_question
     from rag.prompts.generator import cross_languages, keyword_extraction
 
-    kb_ids = req.get("dataset_ids", [])
+    requested_kb_ids = list(dict.fromkeys(req.get("dataset_ids", [])))
+    kb_ids, filtered_kb_ids = _resolve_accessible_dataset_ids(requested_kb_ids, tenant_id)
     page = int(req.get("page", 1))
     size = int(req.get("size", 30))
     question = req.get("question", "")
@@ -1559,15 +1665,28 @@ async def search_datasets(tenant_id: str, req: dict):
         len(question),
     )
 
-    # Access check for all datasets
-    for kb_id in kb_ids:
-        if not KnowledgebaseService.accessible(kb_id, tenant_id):
-            logging.warning("search_datasets access denied: dataset=%s tenant=%s", kb_id, tenant_id)
-            return False, f"Only owner of dataset {kb_id} authorized for this operation."
+    if not kb_ids:
+        logging.warning("search_datasets no accessible dataset: requested=%s tenant=%s", requested_kb_ids, tenant_id)
+        return False, "NO_ACCESSIBLE_DATASET"
+    if filtered_kb_ids:
+        logging.info(
+            "search_datasets filtered inaccessible datasets: requested=%s accessible=%s tenant=%s",
+            requested_kb_ids,
+            kb_ids,
+            tenant_id,
+        )
 
     kbs = KnowledgebaseService.get_by_ids(kb_ids)
     if not kbs:
-        return False, "Datasets not found!"
+        return False, "NO_ACCESSIBLE_DATASET"
+    kb_map = {str(kb.id): kb for kb in kbs if getattr(kb, "id", None)}
+    if kb_map:
+        missing_kb_ids = [kb_id for kb_id in kb_ids if kb_id not in kb_map]
+        filtered_kb_ids.extend(kb_id for kb_id in missing_kb_ids if kb_id not in filtered_kb_ids)
+        kb_ids = [kb_id for kb_id in kb_ids if kb_id in kb_map]
+        kbs = [kb_map[kb_id] for kb_id in kb_ids]
+        if not kbs:
+            return False, "NO_ACCESSIBLE_DATASET"
 
     # All datasets must use the same embedding model
     embd_nms = list(set([split_model_name(kb.embd_id)[0] for kb in kbs]))
@@ -1576,7 +1695,7 @@ async def search_datasets(tenant_id: str, req: dict):
 
     if doc_ids is not None and not isinstance(doc_ids, list):
         return False, "`doc_ids` should be a list"
-    local_doc_ids = list(doc_ids) if doc_ids else []
+    local_doc_ids = _get_acl_doc_ids(kb_ids, tenant_id, doc_ids)
 
     meta_data_filter = {}
     search_id = req.get("search_id", "")
@@ -1626,8 +1745,9 @@ async def search_datasets(tenant_id: str, req: dict):
             chat_mdl,
             local_doc_ids,
             kb_ids=kb_ids,
-            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(kb_ids),
+            metas_loader=lambda: DocMetadataService.get_flatted_meta_by_kbs(kb_ids, doc_ids=_get_acl_doc_ids(kb_ids, tenant_id)),
         )
+        local_doc_ids = _get_acl_doc_ids(kb_ids, tenant_id, local_doc_ids)
 
     tenant_ids = list(dict.fromkeys([kb.tenant_id for kb in kbs if kb.tenant_id]))
     if not tenant_ids:
@@ -1686,5 +1806,13 @@ async def search_datasets(tenant_id: str, req: dict):
     for c in ranks["chunks"]:
         c.pop("vector", None)
     ranks["labels"] = labels
+    ranks = _normalize_search_result(ranks, kbs, size)
+    if req.get("debug"):
+        ranks["access"] = {
+            "requested_dataset_ids": requested_kb_ids,
+            "accessible_dataset_ids": kb_ids,
+            "filtered_dataset_ids": filtered_kb_ids,
+            "mode": "intersection",
+        }
 
     return True, ranks

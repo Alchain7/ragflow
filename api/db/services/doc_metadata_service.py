@@ -747,7 +747,7 @@ class DocMetadataService:
 
     @classmethod
     @DB.connection_context()
-    def get_flatted_meta_by_kbs(cls, kb_ids: List[str]) -> Dict:
+    def get_flatted_meta_by_kbs(cls, kb_ids: List[str], doc_ids: Optional[List[str]] = None) -> Dict:
         """
         Get flattened metadata for documents in knowledge bases.
 
@@ -773,6 +773,8 @@ class DocMetadataService:
             index_name = cls._get_doc_meta_index_name(tenant_id)
 
             condition = {"kb_id": kb_ids}
+            if doc_ids is not None:
+                condition["id"] = doc_ids
             order_by = OrderByExpr()
 
             # Query with large limit

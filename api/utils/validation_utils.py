@@ -901,6 +901,112 @@ class DeleteDocumentReq(DeleteReq):
         return v_list
 
 
+META_FILTER_OPERATOR_ALIASES = {
+    "is": "=",
+    "not is": "\u2260",
+    "!=": "\u2260",
+    ">=": "\u2265",
+    "<=": "\u2264",
+}
+META_FILTER_OPERATORS = {
+    "=",
+    "\u2260",
+    ">",
+    "<",
+    "\u2265",
+    "\u2264",
+    "in",
+    "not in",
+    "contains",
+    "not contains",
+    "start with",
+    "end with",
+    "empty",
+    "not empty",
+}
+
+
+class MetadataFilterConditionReq(BaseModel):
+    """One normalized metadata predicate used by manual retrieval filters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+    op: str
+    value: Any = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_public_condition_names(cls, value: Any):
+        if not isinstance(value, dict):
+            return value
+        normalized = dict(value)
+        if "key" not in normalized and "name" in normalized:
+            normalized["key"] = normalized.pop("name")
+        if "op" not in normalized and "comparison_operator" in normalized:
+            normalized["op"] = normalized.pop("comparison_operator")
+        return normalized
+
+    @field_validator("op", mode="before")
+    @classmethod
+    def normalize_operator(cls, value: Any) -> str:
+        operator = str(value or "").strip().lower()
+        operator = META_FILTER_OPERATOR_ALIASES.get(operator, operator)
+        if operator not in META_FILTER_OPERATORS:
+            raise ValueError(f"unsupported metadata comparison operator: {value}")
+        return operator
+
+    @model_validator(mode="after")
+    def validate_operator_value(self):
+        if self.op in {"empty", "not empty"}:
+            self.value = None
+        elif self.op in {"in", "not in"}:
+            if not isinstance(self.value, list) or not self.value:
+                raise ValueError(f"metadata operator '{self.op}' requires a non-empty array value")
+            if any(item is None or isinstance(item, (dict, list)) for item in self.value):
+                raise ValueError(f"metadata operator '{self.op}' only accepts scalar array members")
+        elif isinstance(self.value, (dict, list)):
+            raise ValueError(f"metadata operator '{self.op}' requires a scalar value")
+        elif self.value is None:
+            raise ValueError(f"metadata operator '{self.op}' requires a value")
+        return self
+
+
+class MetadataSemiAutoFieldReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+    op: str | None = None
+
+    @field_validator("op", mode="before")
+    @classmethod
+    def normalize_optional_operator(cls, value: Any) -> str | None:
+        if value is None or str(value).strip() == "":
+            return None
+        return MetadataFilterConditionReq.normalize_operator(value)
+
+
+class MetadataFilterReq(BaseModel):
+    """Validated metadata filter contract shared by single- and multi-KB search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: Literal["manual", "auto", "semi_auto"] = "manual"
+    logic: Literal["and", "or"] = "and"
+    manual: Annotated[list[MetadataFilterConditionReq], Field(default_factory=list, max_length=50)]
+    semi_auto: Annotated[list[str | MetadataSemiAutoFieldReq], Field(default_factory=list, max_length=50)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_conditions_alias(cls, value: Any):
+        if not isinstance(value, dict):
+            return value
+        normalized = dict(value)
+        if "manual" not in normalized and "conditions" in normalized:
+            normalized["manual"] = normalized.pop("conditions")
+        return normalized
+
+
 class SearchDatasetReq(BaseModel):
     """Request model for searching one dataset."""
 
@@ -919,7 +1025,8 @@ class SearchDatasetReq(BaseModel):
     search_id: Annotated[str | None, Field(default=None)]
     rerank_id: Annotated[str | None, Field(default=None)]
     tenant_rerank_id: Annotated[int | None, Field(default=None)]
-    meta_data_filter: Annotated[dict | None, Field(default=None)]
+    meta_data_filter: Annotated[MetadataFilterReq | None, Field(default=None)]
+    debug: Annotated[bool, Field(default=False)]
 
 
 class SearchDatasetsReq(BaseModel):
@@ -941,7 +1048,8 @@ class SearchDatasetsReq(BaseModel):
     search_id: Annotated[str | None, Field(default=None)]
     rerank_id: Annotated[str | None, Field(default=None)]
     tenant_rerank_id: Annotated[int | None, Field(default=None)]
-    meta_data_filter: Annotated[dict | None, Field(default=None)]
+    meta_data_filter: Annotated[MetadataFilterReq | None, Field(default=None)]
+    debug: Annotated[bool, Field(default=False)]
 
 
 class BaseListReq(BaseModel):
@@ -988,7 +1096,7 @@ class ListDatasetReq(BaseListReq):
 class CreateFolderReq(Base):
     """Request model for creating a folder."""
 
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255), Field(...)]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=FILE_NAME_LEN_LIMIT), Field(...)]
     parent_id: Annotated[str | None, Field(default=None)]
     type: Annotated[str | None, Field(default=None)]
 
@@ -1004,7 +1112,7 @@ class MoveFileReq(Base):
 
     src_file_ids: Annotated[list[str], Field(min_length=1)]
     dest_file_id: Annotated[str | None, Field(default=None)]
-    new_name: Annotated[str | None, StringConstraints(strip_whitespace=True, min_length=1, max_length=255), Field(default=None)]
+    new_name: Annotated[str | None, StringConstraints(strip_whitespace=True, min_length=1, max_length=FILE_NAME_LEN_LIMIT), Field(default=None)]
 
     @model_validator(mode="after")
     def check_operation(self):

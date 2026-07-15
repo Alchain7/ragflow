@@ -185,7 +185,7 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def get_filter_by_kb_id(cls, kb_id, keywords, run_status, types, suffix):
+    def get_filter_by_kb_id(cls, kb_id, keywords, run_status, types, suffix, doc_ids=None):
         """
         returns:
         {
@@ -227,6 +227,8 @@ class DocumentService(CommonService):
             query = query.where(cls.model.type.in_(types))
         if suffix:
             query = query.where(cls.model.suffix.in_(suffix))
+        if doc_ids is not None:
+            query = query.where(cls.model.id.in_(doc_ids))
 
         rows = query.select(cls.model.run, cls.model.suffix, cls.model.id)
         total = rows.count()

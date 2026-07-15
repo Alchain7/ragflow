@@ -51,7 +51,7 @@ from common import settings
 from common.constants import ParserType, RetCode, TaskStatus, SANDBOX_ARTIFACT_BUCKET
 from common.metadata_utils import convert_conditions, meta_filter, turn2jsonschema
 from common.misc_utils import get_uuid, thread_pool_exec
-from api.utils.file_utils import filename_type, thumbnail
+from api.utils.file_utils import filename_type, storage_object_key, thumbnail
 from api.utils.web_utils import CONTENT_TYPE_MAP, html2pdf, is_valid_url, apply_safe_file_response_headers
 from common.ssrf_guard import assert_url_is_safe
 from rag.nlp import search
@@ -497,13 +497,14 @@ async def _upload_web_document(dataset_id, kb, tenant_id, department_fields):
         if filetype == FileType.OTHER.value:
             raise RuntimeError("This type of file has not been supported yet!")
 
-        location = filename
+        doc_id = get_uuid()
+        location = storage_object_key(doc_id)
         while settings.STORAGE_IMPL.obj_exist(dataset_id, location):
             location += "_"
         settings.STORAGE_IMPL.put(dataset_id, location, blob)
 
         doc = {
-            "id": get_uuid(),
+            "id": doc_id,
             "kb_id": kb.id,
             "parser_id": kb.parser_id,
             "pipeline_id": kb.pipeline_id,
@@ -748,7 +749,7 @@ def list_docs(dataset_id, tenant_id):
         return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
 
     if request.args.get("type") == "filter":
-        err_code, err_msg, payload, total = _get_doc_filters_with_request(request, dataset_id)
+        err_code, err_msg, payload, total = _get_doc_filters_with_request(request, dataset_id, tenant_id)
         if err_code != RetCode.SUCCESS:
             return get_data_error_result(code=err_code, message=err_msg)
         return get_json_result(data={"total": total, "filter": payload})
@@ -859,7 +860,7 @@ def _get_docs_with_request(req, dataset_id:str, tenant_id: str):
     return RetCode.SUCCESS, "", docs, total
 
 
-def _get_doc_filters_with_request(req, dataset_id: str):
+def _get_doc_filters_with_request(req, dataset_id: str, tenant_id: str | None = None):
     """Get aggregated document filters with request parameters from a dataset."""
     q = req.args
 
@@ -879,13 +880,11 @@ def _get_doc_filters_with_request(req, dataset_id: str):
         msg = f"Invalid filter run status conditions: {', '.join(invalid_status)}"
         return RetCode.DATA_ERROR, msg, {}, 0
 
-    docs_filter, total = DocumentService.get_filter_by_kb_id(
-        dataset_id,
-        keywords,
-        run_status_converted,
-        types,
-        suffix,
-    )
+    filter_kwargs = {}
+    if tenant_id:
+        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(dataset_id, tenant_id)
+        filter_kwargs["doc_ids"] = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, None)
+    docs_filter, total = DocumentService.get_filter_by_kb_id(dataset_id, keywords, run_status_converted, types, suffix, **filter_kwargs)
     return RetCode.SUCCESS, "", docs_filter, total
 
 
@@ -1709,6 +1708,49 @@ def _content_type_for_document_image(object_name, data):
     return "application/octet-stream"
 
 
+def _resolve_document_id_for_image(kb_id: str, object_name: str) -> str | None:
+    thumbnail_docs = DocumentService.query(kb_id=kb_id, thumbnail=object_name)
+    if thumbnail_docs:
+        return thumbnail_docs[0].id
+
+    ok, kb = KnowledgebaseService.get_by_id(kb_id)
+    if not ok:
+        return None
+    try:
+        chunk = settings.docStoreConn.get(object_name, search.index_name(kb.tenant_id), [kb_id]) or {}
+    except Exception:
+        logging.warning("Failed to resolve image owner: kb_id=%s object_name=%s", kb_id, object_name, exc_info=True)
+        return None
+    doc_id = chunk.get("doc_id")
+    if not doc_id or not DocumentService.query(id=doc_id, kb_id=kb_id):
+        return None
+    return doc_id
+
+
+async def _serve_document_image(image_id: str, expected_doc_id: str | None = None):
+    parsed = _parse_document_image_id(image_id)
+    if expected_doc_id:
+        ok, expected_doc = DocumentService.get_by_id(expected_doc_id)
+        if ok and (not parsed or parsed[0] != expected_doc.kb_id):
+            parsed = (expected_doc.kb_id, image_id)
+    if not parsed:
+        return get_data_error_result(message="Image not found.")
+
+    bucket, object_name = parsed
+    doc_id = await thread_pool_exec(_resolve_document_id_for_image, bucket, object_name)
+    if not doc_id or (expected_doc_id and doc_id != expected_doc_id):
+        return get_data_error_result(message="Image not found.")
+    if not await thread_pool_exec(DocumentService.accessible, doc_id, current_user.id):
+        return get_data_error_result(message="Image not found.")
+
+    data = await thread_pool_exec(settings.STORAGE_IMPL.get, bucket, object_name)
+    if not data:
+        return get_data_error_result(message="Image not found.")
+    response = await make_response(data)
+    response.headers.set("Content-Type", _content_type_for_document_image(object_name, data))
+    return response
+
+
 @manager.route("/documents/images/<image_id>", methods=["GET"])  # noqa: F821
 @login_required(auth_types=[AUTH_JWT, AUTH_API, AUTH_BETA])
 async def get_document_image(image_id):
@@ -1734,17 +1776,17 @@ async def get_document_image(image_id):
               format: binary
     """
     try:
-        parsed = _parse_document_image_id(image_id)
-        if not parsed:
-            return get_data_error_result(message="Image not found.")
-        bkt, nm = parsed
-        data = await thread_pool_exec(settings.STORAGE_IMPL.get, bkt, nm)
-        if not data:
-            return get_data_error_result(message="Image not found.")
-        content_type = _content_type_for_document_image(nm, data)
-        response = await make_response(data)
-        response.headers.set("Content-Type", content_type)
-        return response
+        return await _serve_document_image(image_id)
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/documents/<doc_id>/images/<image_id>", methods=["GET"])  # noqa: F821
+@login_required(auth_types=[AUTH_JWT, AUTH_API, AUTH_BETA])
+async def get_document_scoped_image(doc_id, image_id):
+    """Return an image only when it belongs to the requested accessible document."""
+    try:
+        return await _serve_document_image(image_id, expected_doc_id=doc_id)
     except Exception as e:
         return server_error_response(e)
 

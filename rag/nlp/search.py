@@ -820,10 +820,11 @@ class Dealer:
             p += limit
         return res
 
-    def all_tags(self, tenant_id: str, kb_ids: list[str], S=1000):
+    def all_tags(self, tenant_id: str, kb_ids: list[str], S=1000, doc_ids: list[str] | None = None):
         if not self.dataStore.index_exist(index_name(tenant_id), kb_ids[0]):
             return []
-        res = self.dataStore.search([], [], {}, [], OrderByExpr(), 0, 0, index_name(tenant_id), kb_ids, ["tag_kwd"])
+        condition = {"doc_id": doc_ids} if doc_ids is not None else {}
+        res = self.dataStore.search([], [], condition, [], OrderByExpr(), 0, 0, index_name(tenant_id), kb_ids, ["tag_kwd"])
         return self.dataStore.get_aggregation(res, "tag_kwd")
 
     def all_tags_in_portion(self, tenant_id: str, kb_ids: list[str], S=1000):

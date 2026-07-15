@@ -40,7 +40,7 @@ from common.ssrf_guard import assert_url_is_safe
 from common.constants import TaskStatus, FileSource, ParserType, MAXIMUM_PAGE_NUMBER
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.task_service import TaskService
-from api.utils.file_utils import filename_type, read_potential_broken_pdf, thumbnail_img, sanitize_path
+from api.utils.file_utils import filename_type, read_potential_broken_pdf, sanitize_path, storage_object_key, thumbnail_img
 from rag.llm.cv_model import GptV4
 from common import settings
 
@@ -526,7 +526,8 @@ class FileService(CommonService):
                 if filetype == FileType.OTHER.value:
                     raise RuntimeError("This type of file has not been supported yet!")
 
-                location = filename if not safe_parent_path else f"{safe_parent_path}/{filename}"
+                location_seed = f"{safe_parent_path}/{doc_id}" if safe_parent_path else doc_id
+                location = storage_object_key(location_seed)
                 while settings.STORAGE_IMPL.obj_exist(kb.id, location):
                     location += "_"
 
