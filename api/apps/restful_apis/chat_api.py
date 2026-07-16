@@ -30,7 +30,7 @@ from api.apps.services import chat_config_service, model_config_service
 from api.apps.restful_apis._generation_params import merge_generation_config, pop_generation_config
 from api.db.services import duplicate_name
 from api.db.joint_services.tenant_model_service import (
-    get_tenant_default_model_by_type, get_model_config_from_provider_instance, get_api_key, split_model_name
+    get_tenant_default_model_by_type, get_model_config_from_provider_instance, get_api_key
 )
 from api.db.services.chunk_feedback_service import ChunkFeedbackService
 from api.db.services.conversation_service import ConversationService, structure_answer
@@ -396,10 +396,6 @@ async def _validate_dataset_ids(dataset_ids, tenant_id):
         if kb.chunk_num == 0:
             return f"The dataset {dataset_id} doesn't own parsed file"
         kbs.append(kb)
-
-    embd_ids = [split_model_name(kb.embd_id)[0] for kb in kbs]
-    if len(set(embd_ids)) > 1:
-        return f'Datasets use different embedding models: {[kb.embd_id for kb in kbs]}'
 
     return normalized_ids
 

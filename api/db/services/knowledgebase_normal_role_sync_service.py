@@ -22,7 +22,6 @@ from hashlib import sha256
 import logging
 from threading import Thread
 
-from api.apps.services import model_config_service
 from api.db.db_models import DB, Document, Knowledgebase, KnowledgebaseNormalRoleSync
 from api.db.services.common_service import CommonService
 from api.db.services.document_service import DocumentService
@@ -66,7 +65,8 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
 
     @staticmethod
     def _is_normal_role_user(user) -> bool:
-        return model_config_service.get_user_model_config_role(user) == model_config_service.ROLE_COMMON
+        roles = {str(role).lower() for role in (getattr(user, "ruoyi_roles", None) or [])}
+        return not getattr(user, "is_superuser", False) and not (roles & _PRIVILEGED_ROLE_KEYS)
 
     @staticmethod
     def _matches_dept_target(user, target_id: str, include_children: bool) -> bool:
@@ -115,6 +115,10 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
 
     @staticmethod
     def _platform_embedding_models(user) -> tuple[bool, list[dict]]:
+        # Import lazily: importing api.apps while dialog_service is initializing
+        # creates a circular dependency through the route registration module.
+        from api.apps.services import model_config_service
+
         success, result = model_config_service.list_platform_models(user, LLMType.EMBEDDING)
         if not success:
             return False, []

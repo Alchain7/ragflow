@@ -392,13 +392,20 @@ async def async_chat_solo(dialog, messages, stream=True, session_id=None):
 def get_models(dialog, kb_ids=None, trace_context=None, langfuse_session_id=None):
     embd_mdl, chat_mdl, rerank_mdl, tts_mdl = None, None, None, None
     kbs = KnowledgebaseService.get_by_ids(kb_ids if kb_ids is not None else dialog.kb_ids)
-    embedding_list = list(set([kb.embd_id for kb in kbs]))
+    embedding_ids = {kb.embd_id for kb in kbs}
 
-    if embedding_list:
-        embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(kbs[0].tenant_id, LLMType.EMBEDDING, embedding_list[0])
+    # Mixed embeddings are instantiated by retrieve_by_embedding_groups.  Do not
+    # pair an arbitrary set member with the first KB's tenant here.
+    if len(embedding_ids) == 1 and kbs:
+        embedding_kb = kbs[0]
+        embd_owner_tenant_id, embd_model_config = get_model_config_from_provider_instance_with_fallback(
+            embedding_kb.tenant_id,
+            LLMType.EMBEDDING,
+            embedding_kb.embd_id,
+        )
         embd_mdl = LLMBundle(embd_owner_tenant_id, embd_model_config, trace_context=trace_context, langfuse_session_id=langfuse_session_id)
         if not embd_mdl:
-            raise LookupError("Embedding model(%s) not found" % embedding_list[0])
+            raise LookupError("Embedding model(%s) not found" % embedding_kb.embd_id)
 
     chat_tenant_id = _runtime_chat_tenant_id(dialog)
     if dialog.llm_id:
@@ -616,6 +623,24 @@ BAD_CITATION_PATTERNS = [
     re.compile(r"ref\s*(\d+)", flags=re.IGNORECASE),  # ref12、REF 12
 ]
 CITATION_MARKER_PATTERN = re.compile(r"\[(?:ID:)?([0-9\u0660-\u0669\u06F0-\u06F9]+)\]")
+CURRENT_KNOWLEDGE_CITATION_SCOPE = """
+
+# Citation Scope for This Response:
+- Cite only the numbered sources in the current knowledge-base context supplied with this response.
+- Do not reuse citation numbers from chat history or cite claims that appear only in chat history.
+- When the current knowledge-base context does not support a claim, answer without a citation and state that the current knowledge base has no relevant evidence.
+"""
+
+
+def _sanitize_rag_chat_history_citations(messages: list[dict]) -> list[dict]:
+    """Keep conversational context without letting prior turn indices leak into this turn."""
+    sanitized = []
+    for message in messages:
+        next_message = dict(message)
+        if next_message.get("role") == "assistant" and isinstance(next_message.get("content"), str):
+            next_message["content"] = CITATION_MARKER_PATTERN.sub("", next_message["content"])
+        sanitized.append(next_message)
+    return sanitized
 
 
 def repair_bad_citation_formats(answer: str, kbinfos: dict, idx: set):
@@ -948,8 +973,9 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
     msg = [{"role": "system", "content": prompt_config["system"].format(**kwargs) + attachments_}]
     prompt4citation = ""
     if knowledges and (prompt_config.get("quote", True) and kwargs.get("quote", True)):
-        prompt4citation = citation_prompt()
-    msg.extend([{"role": m["role"], "content": re.sub(r"##\d+\$\$", "", m["content"])} for m in messages if m["role"] != "system"])
+        prompt4citation = citation_prompt() + CURRENT_KNOWLEDGE_CITATION_SCOPE
+    history_messages = _sanitize_rag_chat_history_citations(messages)
+    msg.extend([{"role": m["role"], "content": re.sub(r"##\d+\$\$", "", m["content"])} for m in history_messages if m["role"] != "system"])
     used_token_count, msg = message_fit_in(msg, int(max_tokens * 0.95))
     if llm_model_config["model_type"] == "chat" and image_attachments:
         convert_last_user_msg_to_multimodal(msg, image_attachments, factory)
@@ -1787,6 +1813,14 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
     include_reference_metadata, metadata_fields = _resolve_reference_metadata(search_config)
 
     source_kb_ids = list(kb_ids or [])
+    if not source_kb_ids:
+        yield {
+            "answer": "**ERROR**: No KB selected",
+            "reference": {},
+            "final": True,
+        }
+        return
+
     user_ok, user = UserService.get_by_id(tenant_id)
     if user_ok and user:
         effective = KnowledgebaseNormalRoleSyncService.resolve_effective_dataset_ids(source_kb_ids, user)
