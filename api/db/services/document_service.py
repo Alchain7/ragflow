@@ -28,6 +28,7 @@ from api.db.services.common_service import CommonService, retry_deadlock_operati
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.doc_metadata_service import DocMetadataService
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 
 from common import settings
 from common.constants import ParserType, StatusEnum, TaskStatus, SVR_CONSUMER_GROUP_NAME, MAXIMUM_TASK_PAGE_NUMBER
@@ -358,6 +359,16 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def get_total_size_by_owner_id(cls, owner_id):
+        query = (
+            cls.model.select(fn.COALESCE(fn.SUM(cls.model.size), 0))
+            .join(Knowledgebase, on=(cls.model.kb_id == Knowledgebase.id))
+            .where(Knowledgebase.tenant_id == owner_id)
+        )
+        return int(query.scalar()) or 0
+
+    @classmethod
+    @DB.connection_context()
     def get_all_doc_ids_by_kb_ids(cls, kb_ids):
         fields = [cls.model.id, cls.model.kb_id]
         docs = cls.model.select(*fields).where(cls.model.kb_id.in_(kb_ids))
@@ -454,9 +465,6 @@ class DocumentService(CommonService):
     def remove_document(cls, doc, tenant_id):
         from api.db.services.task_service import TaskService, cancel_all_task_of
 
-        if not cls.delete_document_and_update_kb_counts(doc.id):
-            return True
-
         chunk_index_name = search.index_name(tenant_id)
         chunk_index_exists = settings.docStoreConn.index_exist(chunk_index_name, doc.kb_id)
 
@@ -467,18 +475,22 @@ class DocumentService(CommonService):
         except Exception as e:
             logging.warning(f"Failed to cancel tasks for document {doc.id}: {e}")
 
+        # Keep the document/task rows until external cleanup succeeds so the
+        # scheduled cleaner can still retry after a transient storage failure.
+        try:
+            TaskArtifactCleanupService.cleanup_document_artifacts(doc.id, tenant_id, doc.kb_id)
+        except Exception as e:
+            logging.error("Failed to clean artifacts for document %s: %s", doc.id, e)
+            return False
+
+        if not cls.delete_document_and_update_kb_counts(doc.id):
+            return True
+
         # Delete tasks from database
         try:
             TaskService.filter_delete([Task.doc_id == doc.id])
         except Exception as e:
             logging.warning(f"Failed to delete tasks for document {doc.id}: {e}")
-
-        # Delete chunk images (non-critical, log and continue)
-        try:
-            if chunk_index_exists:
-                cls.delete_chunk_images(doc, tenant_id)
-        except Exception as e:
-            logging.warning(f"Failed to delete chunk images for document {doc.id}: {e}")
 
         # Delete thumbnail (non-critical, log and continue)
         try:
@@ -487,12 +499,6 @@ class DocumentService(CommonService):
                     settings.STORAGE_IMPL.rm(doc.kb_id, doc.thumbnail)
         except Exception as e:
             logging.warning(f"Failed to delete thumbnail for document {doc.id}: {e}")
-
-        # Delete chunks from doc store - this is critical, log errors
-        try:
-            settings.docStoreConn.delete({"doc_id": doc.id}, chunk_index_name, doc.kb_id)
-        except Exception as e:
-            logging.error(f"Failed to delete chunks from doc store for document {doc.id}: {e}")
 
         # Delete document metadata (non-critical, log and continue)
         try:

@@ -42,6 +42,7 @@ from rag.nlp import search
 from rag.svr.task_executor_refactor.task_context import TaskContext
 from rag.utils.base64_image import image2id
 
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from api.db.services.task_service import TaskService
 from rag.svr.task_executor_refactor.constants import GRAPH_RAPTOR_FAKE_DOC_ID
 
@@ -183,6 +184,7 @@ class ChunkService:
         """Prepare docs and upload images to MinIO."""
         ctx = self._task_context
         docs = []
+        image_candidate_ids = set()
         doc = {
             "doc_id": ctx.doc_id,
             "kb_id": str(ctx.kb_id)
@@ -194,6 +196,7 @@ class ChunkService:
 
         @timeout(60)
         async def upload_to_minio(document, chunk):
+            d = None
             try:
                 d = copy.deepcopy(document)
                 d.update(chunk)
@@ -212,11 +215,13 @@ class ChunkService:
                     docs.append(d)
                     return
 
+                image_candidate_ids.add(f"{ctx.kb_id}-{d['id']}")
                 await image2id(d, partial(settings.STORAGE_IMPL.put, tenant_id=ctx.tenant_id), d["id"], ctx.kb_id)
                 docs.append(d)
             except Exception:
+                chunk_id = d.get("id", "unknown") if isinstance(d, dict) else "unknown"
                 logging.exception(
-                    "Saving image of chunk {}/{}/{} got exception".format(ctx.location, ctx.name, d["id"]))
+                    "Saving image of chunk {}/{}/{} got exception".format(ctx.location, ctx.name, chunk_id))
                 raise
 
         tasks = []
@@ -224,16 +229,34 @@ class ChunkService:
             tasks.append(asyncio.create_task(upload_to_minio(doc, ck)))
         try:
             await asyncio.gather(*tasks, return_exceptions=False)
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logging.error(f"MINIO PUT({ctx.name}) got exception: {e}")
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self._persist_uploaded_image_ids(docs, image_candidate_ids)
             raise
+
+        await self._persist_uploaded_image_ids(docs, image_candidate_ids)
 
         el = timer() - st
         logging.info("MINIO PUT({}) cost {:.3f} s".format(ctx.name, el))
         return docs
+
+    async def _persist_uploaded_image_ids(self, docs: List[Dict], image_candidate_ids: set[str]) -> None:
+        ctx = self._task_context
+        image_ids = sorted(
+            image_candidate_ids
+            | {str(document["img_id"]) for document in docs if document.get("img_id")}
+        )
+        if image_ids:
+            try:
+                await thread_pool_exec(TaskService.update_image_ids, ctx.id, " ".join(image_ids))
+            except Exception:
+                # Without the DB record a later cleanup cannot discover images
+                # uploaded before embedding. Remove them immediately as fallback.
+                await thread_pool_exec(TaskArtifactCleanupService.delete_image_ids, image_ids, ctx.kb_id)
+                raise
 
     def _progress(self, prog=None, msg=None):
         """Progress callback helper."""
@@ -476,7 +499,7 @@ class ChunkService:
         """Delete a chunk's image from storage."""
         try:
             async with self._task_context.minio_limiter:
-                settings.STORAGE_IMPL.delete(kb_id, chunk_id)
+                settings.STORAGE_IMPL.rm(kb_id, chunk_id)
         except Exception:
             logging.exception(f"Deleting image of chunk {chunk_id} got exception")
             raise

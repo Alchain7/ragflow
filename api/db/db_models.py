@@ -758,6 +758,7 @@ class User(DataBaseModel, AuthUser):
             result["phone"] = self.phone
             result["ruoyiUserId"] = self.ruoyi_user_id
             result["ruoyiRoles"] = self.ruoyi_roles or []
+            result["permissions"] = self.ruoyi_permissions or []
         logging.debug("User %s serialized safely, filtered fields: %s", self.id, self.SENSITIVE_FIELDS)
         return result
 
@@ -1077,6 +1078,9 @@ class Task(DataBaseModel):
     retry_count = IntegerField(default=0)
     digest = TextField(null=True, help_text="task digest", default="")
     chunk_ids = LongTextField(null=True, help_text="chunk ids", default="")
+    image_ids = LongTextField(null=True, help_text="uploaded chunk image ids", default="")
+    artifact_cleanup_pending = BooleanField(default=False, index=True, help_text="whether failed task artifacts require cleanup")
+    artifact_cleanup_at = DateTimeField(null=True, index=True, help_text="last successful artifact cleanup time")
 
 
 class Dialog(DataBaseModel):
@@ -1986,6 +1990,9 @@ def migrate_db():
     alter_db_add_column(migrator, "api_token", "beta", CharField(max_length=255, null=True, index=True))
     alter_db_add_column(migrator, "task", "digest", TextField(null=True, help_text="task digest", default=""))
     alter_db_add_column(migrator, "task", "chunk_ids", LongTextField(null=True, help_text="chunk ids", default=""))
+    alter_db_add_column(migrator, "task", "image_ids", LongTextField(null=True, help_text="uploaded chunk image ids", default=""))
+    alter_db_add_column(migrator, "task", "artifact_cleanup_pending", BooleanField(default=False, index=True, help_text="whether failed task artifacts require cleanup"))
+    alter_db_add_column(migrator, "task", "artifact_cleanup_at", DateTimeField(null=True, index=True, help_text="last successful artifact cleanup time"))
     alter_db_add_column(migrator, "conversation", "user_id", CharField(max_length=255, null=True, help_text="user_id", index=True))
     alter_db_add_column(migrator, "task", "task_type", CharField(max_length=32, null=False, default=""))
     alter_db_add_column(migrator, "task", "priority", IntegerField(default=0))

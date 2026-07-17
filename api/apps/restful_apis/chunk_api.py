@@ -38,6 +38,7 @@ from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.task_service import TaskService, cancel_all_task_of, queue_tasks
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from api.db.services.tenant_llm_service import TenantLLMService
 from api.utils.api_utils import (
     add_tenant_id_to_kwargs,
@@ -183,7 +184,7 @@ async def parse(tenant_id, dataset_id):
             continue
         if not doc:
             return get_error_data_result(message=f"You don't own the document {id}.")
-        info = {"run": "1", "progress": 0, "progress_msg": "", "chunk_num": 0, "token_num": 0}
+        info = {"run": "1", "progress": 0, "progress_msg": ""}
         if (
             DocumentService.filter_update(
                 [
@@ -195,16 +196,12 @@ async def parse(tenant_id, dataset_id):
             == 0
         ):
             return get_error_data_result("Can't parse document that is currently being processed")
-        index_name = search.index_name(dataset_tenant_id)
-        if settings.docStoreConn.index_exist(index_name, dataset_id):
-            settings.docStoreConn.delete({"doc_id": id}, index_name, dataset_id)
-        else:
-            logging.info(
-                "Skipping chunk delete during parse for doc %s: index %s/%s does not exist",
-                id,
-                index_name,
-                dataset_id,
-            )
+        TaskArtifactCleanupService.cleanup_document_artifacts(
+            id,
+            dataset_tenant_id,
+            dataset_id,
+            reset_counters=True,
+        )
         TaskService.filter_delete([Task.doc_id == id])
         e, doc = DocumentService.get_by_id(id)
         doc = doc.to_dict()
@@ -255,18 +252,14 @@ async def stop_parsing(tenant_id, dataset_id):
                 data={"error_code": DOC_STOP_PARSING_INVALID_STATE_ERROR_CODE},
             )
         cancel_all_task_of(id)
+        TaskArtifactCleanupService.cleanup_document_artifacts(
+            id,
+            dataset_tenant_id,
+            dataset_id,
+            reset_counters=True,
+        )
         info = {"run": "2", "progress": 0, "chunk_num": 0}
         DocumentService.update_by_id(id, info)
-        index_name = search.index_name(dataset_tenant_id)
-        if settings.docStoreConn.index_exist(index_name, dataset_id):
-            settings.docStoreConn.delete({"doc_id": doc[0].id}, index_name, dataset_id)
-        else:
-            logging.info(
-                "Skipping chunk delete during stop_parsing for doc %s: index %s/%s does not exist",
-                doc[0].id,
-                index_name,
-                dataset_id,
-            )
         success_count += 1
     if duplicate_messages:
         if success_count > 0:
@@ -627,19 +620,24 @@ async def rm_chunk(tenant_id, dataset_id, document_id):
     if not chunk_ids:
         if req.get("delete_all") is True:
             doc = docs[0]
-            DocumentService.delete_chunk_images(doc, dataset_tenant_id)
-            chunk_number = settings.docStoreConn.delete({"doc_id": document_id}, search.index_name(dataset_tenant_id), dataset_id)
-            if chunk_number != 0:
-                DocumentService.decrement_chunk_num(document_id, dataset_id, 1, chunk_number, 0)
+            cleanup_result = TaskArtifactCleanupService.cleanup_document_artifacts(
+                document_id,
+                dataset_tenant_id,
+                dataset_id,
+                reset_counters=True,
+            )
+            chunk_number = cleanup_result["chunks"]
             return get_result(message=f"deleted {chunk_number} chunks")
         return get_result()
 
     unique_chunk_ids, duplicate_messages = check_duplicate_ids(chunk_ids, "chunk")
-    chunk_number = settings.docStoreConn.delete(
-        {"doc_id": document_id, "id": unique_chunk_ids},
-        search.index_name(dataset_tenant_id),
+    cleanup_result = TaskArtifactCleanupService.cleanup_chunk_artifacts(
+        document_id,
+        dataset_tenant_id,
         dataset_id,
+        unique_chunk_ids,
     )
+    chunk_number = cleanup_result["chunks"]
     if chunk_number != 0:
         DocumentService.decrement_chunk_num(document_id, dataset_id, 1, chunk_number, 0)
     if chunk_number != len(unique_chunk_ids):

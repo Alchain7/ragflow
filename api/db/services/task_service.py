@@ -27,6 +27,7 @@ from api.db import FileType
 from api.db.db_models import Task, Document, Knowledgebase, Tenant
 from api.db.services.common_service import CommonService
 from api.db.services.document_service import DocumentService
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp
 from common.constants import StatusEnum, TaskStatus, MAXIMUM_PAGE_NUMBER, MAXIMUM_TASK_PAGE_NUMBER
@@ -131,11 +132,14 @@ class TaskService(CommonService):
             msg = "\nERROR: Task is abandoned after 3 times attempts."
             prog = -1
 
-        cls.model.update(
-            progress_msg=cls.model.progress_msg + msg,
-            progress=prog,
-            retry_count=docs[0]["retry_count"] + 1,
-        ).where(cls.model.id == docs[0]["id"]).execute()
+        receive_update = {
+            "progress_msg": cls.model.progress_msg + msg,
+            "progress": prog,
+            "retry_count": docs[0]["retry_count"] + 1,
+        }
+        if prog < 0:
+            receive_update["artifact_cleanup_pending"] = True
+        cls.model.update(**receive_update).where(cls.model.id == docs[0]["id"]).execute()
 
         if docs[0]["retry_count"] >= 3:
             return None
@@ -163,6 +167,7 @@ class TaskService(CommonService):
             cls.model.progress,
             cls.model.digest,
             cls.model.chunk_ids,
+            cls.model.image_ids,
         ]
         tasks = (
             cls.model.select(*fields).order_by(cls.model.from_page.asc(), cls.model.create_time.desc())
@@ -196,6 +201,7 @@ class TaskService(CommonService):
             cls.model.progress_msg,
             cls.model.digest,
             cls.model.chunk_ids,
+            cls.model.image_ids,
             cls.model.create_time
         ]
         tasks = (
@@ -219,7 +225,13 @@ class TaskService(CommonService):
             id (str): The unique identifier of the task.
             chunk_ids (str): Space-separated string of chunk identifiers.
         """
-        cls.model.update(chunk_ids=chunk_ids).where(cls.model.id == id).execute()
+        cls.model.update(chunk_ids=chunk_ids, artifact_cleanup_pending=True).where(cls.model.id == id).execute()
+
+    @classmethod
+    @DB.connection_context()
+    def update_image_ids(cls, id: str, image_ids: str):
+        """Persist uploaded parse-image IDs so failed tasks can remove them."""
+        cls.model.update(image_ids=image_ids, artifact_cleanup_pending=True).where(cls.model.id == id).execute()
 
     @classmethod
     @DB.connection_context()
@@ -305,8 +317,9 @@ class TaskService(CommonService):
 
         Update Rules:
             - progress_msg: Always appends the new message to the existing one, and trims the result to max 3000 lines.
-            - progress: Updates when (a) new progress >= 1 (allows recovery from -1), or
-                        (b) current progress != -1 AND (new progress is -1 OR greater than existing).
+            - progress: Updates when the value advances or fails. A terminal success may
+                        recover from -1 only until artifact cleanup has run; late success
+                        callbacks after cleanup are ignored.
 
         Args:
             id (str): The unique identifier of the task to update.
@@ -325,10 +338,23 @@ class TaskService(CommonService):
                 cls.model.update(progress_msg=progress_msg).where(cls.model.id == id).execute()
             if "progress" in info:
                 prog = info["progress"]
-                cls.model.update(progress=prog).where(
-                    (cls.model.id == id) &
-                    ((prog >= 1) | ((cls.model.progress != -1) &
-                    ((prog == -1) | (prog > cls.model.progress))))
+                progress_update = {"progress": prog}
+                if prog < 0:
+                    progress_update["artifact_cleanup_pending"] = True
+                elif prog >= 1:
+                    progress_update["artifact_cleanup_pending"] = False
+                if prog >= 1:
+                    progress_condition = (
+                        (cls.model.progress != -1)
+                        | cls.model.artifact_cleanup_at.is_null(True)
+                    )
+                else:
+                    progress_condition = (
+                        (cls.model.progress != -1)
+                        & ((prog == -1) | (prog > cls.model.progress))
+                    )
+                cls.model.update(**progress_update).where(
+                    (cls.model.id == id) & progress_condition
                 ).execute()
         else:
             with DB.lock("update_progress", -1):
@@ -337,10 +363,23 @@ class TaskService(CommonService):
                     cls.model.update(progress_msg=progress_msg).where(cls.model.id == id).execute()
                 if "progress" in info:
                     prog = info["progress"]
-                    cls.model.update(progress=prog).where(
-                        (cls.model.id == id) &
-                        ((prog >= 1) | ((cls.model.progress != -1) &
-                        ((prog == -1) | (prog > cls.model.progress))))
+                    progress_update = {"progress": prog}
+                    if prog < 0:
+                        progress_update["artifact_cleanup_pending"] = True
+                    elif prog >= 1:
+                        progress_update["artifact_cleanup_pending"] = False
+                    if prog >= 1:
+                        progress_condition = (
+                            (cls.model.progress != -1)
+                            | cls.model.artifact_cleanup_at.is_null(True)
+                        )
+                    else:
+                        progress_condition = (
+                            (cls.model.progress != -1)
+                            & ((prog == -1) | (prog > cls.model.progress))
+                        )
+                    cls.model.update(**progress_update).where(
+                        (cls.model.id == id) & progress_condition
                     ).execute()
 
         begin_at = task.begin_at
@@ -445,11 +484,16 @@ def queue_tasks(doc: dict, bucket: str, name: str, priority: int):
     if prev_tasks:
         for task in parse_task_array:
             ck_num += reuse_prev_task_chunks(task, prev_tasks, chunking_config)
-        TaskService.filter_delete([Task.doc_id == doc["id"]])
         pre_chunk_ids = []
+        pre_image_ids = []
         for pre_task in prev_tasks:
             if pre_task["chunk_ids"]:
                 pre_chunk_ids.extend(pre_task["chunk_ids"].split())
+            if pre_task.get("image_ids"):
+                pre_image_ids.extend(pre_task["image_ids"].split())
+        if pre_image_ids:
+            TaskArtifactCleanupService.delete_image_ids(pre_image_ids, chunking_config["kb_id"])
+        TaskService.filter_delete([Task.doc_id == doc["id"]])
         if pre_chunk_ids:
             settings.docStoreConn.delete({"id": pre_chunk_ids}, search.index_name(chunking_config["tenant_id"]),
                                          chunking_config["kb_id"])
@@ -500,6 +544,7 @@ def reuse_prev_task_chunks(task: dict, prev_tasks: list[dict], chunking_config: 
     if prev_task["progress"] < 1.0 or not prev_task["chunk_ids"]:
         return 0
     task["chunk_ids"] = prev_task["chunk_ids"]
+    task["image_ids"] = prev_task.get("image_ids", "")
     task["progress"] = 1.0
     if "from_page" in task and "to_page" in task and (int(task['to_page']) - int(task['from_page']) >= 10 ** 6 or (int(task['from_page']) == MAXIMUM_TASK_PAGE_NUMBER and int(task['to_page']) == MAXIMUM_TASK_PAGE_NUMBER)):
         task["progress_msg"] = f"Page({task['from_page']}~{task['to_page']}): "
@@ -508,6 +553,7 @@ def reuse_prev_task_chunks(task: dict, prev_tasks: list[dict], chunking_config: 
     task["progress_msg"] = " ".join(
         [datetime.now().strftime("%H:%M:%S"), task["progress_msg"], "Reused previous task's chunks."])
     prev_task["chunk_ids"] = ""
+    prev_task["image_ids"] = ""
 
     return len(task["chunk_ids"].split())
 

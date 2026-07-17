@@ -29,6 +29,11 @@ from api.constants import FILE_NAME_LEN_LIMIT, IMG_BASE64_PREFIX
 from api.apps.services.document_api_service import validate_document_update_fields, map_doc_keys, \
     map_doc_keys_with_run_status, update_document_name_only, update_chunk_method, update_document_status_only, \
     reset_document_for_reparse
+from api.apps.services.knowledge_storage_quota_service import (
+    KnowledgeStorageQuotaError,
+    KnowledgeStorageQuotaExceededError,
+    KnowledgeStorageQuotaService,
+)
 from api.db import VALID_FILE_TYPES, FileType
 from api.db.services import duplicate_name
 from api.db.services.doc_metadata_service import DocMetadataService
@@ -40,6 +45,7 @@ from api.db.services.file_service import FileService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.task_service import TaskService, cancel_all_task_of
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from api.utils.api_utils import construct_json_result, get_data_error_result, get_error_data_result, get_result, get_json_result, \
     server_error_response, add_tenant_id_to_kwargs, get_request_json, get_error_argument_result, check_duplicate_ids
 from api.utils.pagination_utils import validate_rest_api_page_size
@@ -436,6 +442,7 @@ async def upload_document(dataset_id, tenant_id):
                     description: Processing status.
     """
     upload_type = (request.args.get("type") or "local").lower()
+    ruoyi_token = request.headers.get("Authorization", "")
     e, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not e:
         logging.error(f"Can't find the dataset with ID {dataset_id}!")
@@ -451,7 +458,7 @@ async def upload_document(dataset_id, tenant_id):
         return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
 
     if upload_type == "web":
-        return await _upload_web_document(dataset_id, kb, tenant_id, department_fields)
+        return await _upload_web_document(dataset_id, kb, tenant_id, department_fields, ruoyi_token)
 
     if upload_type == "empty":
         return await _upload_empty_document(dataset_id, kb, tenant_id, department_fields)
@@ -462,10 +469,10 @@ async def upload_document(dataset_id, tenant_id):
             code=RetCode.ARGUMENT_ERROR,
         )
 
-    return await _upload_local_documents(kb, tenant_id, department_fields)
+    return await _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token)
 
 
-async def _upload_web_document(dataset_id, kb, tenant_id, department_fields):
+async def _upload_web_document(dataset_id, kb, tenant_id, department_fields, ruoyi_token):
     form = await request.form
     name = (form.get("name") or "").strip()
     url = form.get("url")
@@ -486,52 +493,65 @@ async def _upload_web_document(dataset_id, kb, tenant_id, department_fields):
     if not blob:
         return server_error_response(ValueError("Download failure."))
 
+    try:
+        doc = await thread_pool_exec(
+            KnowledgeStorageQuotaService.run_with_quota,
+            kb.tenant_id,
+            len(blob),
+            ruoyi_token,
+            lambda: _store_web_document(dataset_id, kb, tenant_id, department_fields, name, blob),
+        )
+        return get_result(data=map_doc_keys_with_run_status(doc, run_status="0"))
+    except KnowledgeStorageQuotaError as exc:
+        return _knowledge_storage_quota_error_response(exc)
+    except Exception as e:
+        return server_error_response(e)
+
+
+def _store_web_document(dataset_id, kb, tenant_id, department_fields, name, blob):
     root_folder = FileService.get_root_folder(kb.tenant_id)
     FileService.init_knowledgebase_docs(root_folder["id"], kb.tenant_id)
     kb_root_folder = FileService.get_kb_folder(kb.tenant_id)
     kb_folder = FileService.new_a_file_from_kb(kb.tenant_id, kb.name, kb_root_folder["id"])
 
-    try:
-        filename = duplicate_name(DocumentService.query, name=f"{name}.pdf", kb_id=kb.id)
-        filetype = filename_type(filename)
-        if filetype == FileType.OTHER.value:
-            raise RuntimeError("This type of file has not been supported yet!")
+    filename = duplicate_name(DocumentService.query, name=f"{name}.pdf", kb_id=kb.id)
+    filetype = filename_type(filename)
+    if filetype == FileType.OTHER.value:
+        raise RuntimeError("This type of file has not been supported yet!")
 
-        doc_id = get_uuid()
-        location = storage_object_key(doc_id)
-        while settings.STORAGE_IMPL.obj_exist(dataset_id, location):
-            location += "_"
-        settings.STORAGE_IMPL.put(dataset_id, location, blob)
+    doc_id = get_uuid()
+    location = storage_object_key(doc_id)
+    while settings.STORAGE_IMPL.obj_exist(dataset_id, location):
+        location += "_"
+    settings.STORAGE_IMPL.put(dataset_id, location, blob)
 
-        doc = {
-            "id": doc_id,
-            "kb_id": kb.id,
-            "parser_id": kb.parser_id,
-            "pipeline_id": kb.pipeline_id,
-            "parser_config": kb.parser_config,
-            "created_by": tenant_id,
-            "type": filetype,
-            "name": filename,
-            "location": location,
-            "size": len(blob),
-            "thumbnail": thumbnail(filename, blob),
-            "suffix": Path(filename).suffix.lstrip("."),
-            **department_fields,
-        }
-        if doc["type"] == FileType.VISUAL:
-            doc["parser_id"] = ParserType.PICTURE.value
-        if doc["type"] == FileType.AURAL:
-            doc["parser_id"] = ParserType.AUDIO.value
-        if re.search(r"\.(ppt|pptx|pages)$", filename):
-            doc["parser_id"] = ParserType.PRESENTATION.value
-        if re.search(r"\.(eml)$", filename):
-            doc["parser_id"] = ParserType.EMAIL.value
+    doc = {
+        "id": doc_id,
+        "kb_id": kb.id,
+        "parser_id": kb.parser_id,
+        "pipeline_id": kb.pipeline_id,
+        "parser_config": kb.parser_config,
+        "created_by": tenant_id,
+        "type": filetype,
+        "name": filename,
+        "location": location,
+        "size": len(blob),
+        "thumbnail": thumbnail(filename, blob),
+        "suffix": Path(filename).suffix.lstrip("."),
+        **department_fields,
+    }
+    if doc["type"] == FileType.VISUAL:
+        doc["parser_id"] = ParserType.PICTURE.value
+    if doc["type"] == FileType.AURAL:
+        doc["parser_id"] = ParserType.AUDIO.value
+    if re.search(r"\.(ppt|pptx|pages)$", filename):
+        doc["parser_id"] = ParserType.PRESENTATION.value
+    if re.search(r"\.(eml)$", filename):
+        doc["parser_id"] = ParserType.EMAIL.value
 
-        DocumentService.insert(doc)
-        FileService.add_file_from_kb(doc, kb_folder["id"], kb.tenant_id)
-        return get_result(data=map_doc_keys_with_run_status(doc, run_status="0"))
-    except Exception as e:
-        return server_error_response(e)
+    DocumentService.insert(doc)
+    FileService.add_file_from_kb(doc, kb_folder["id"], kb.tenant_id)
+    return doc
 
 
 async def _upload_empty_document(dataset_id, kb, tenant_id, department_fields):
@@ -578,7 +598,7 @@ async def _upload_empty_document(dataset_id, kb, tenant_id, department_fields):
         return server_error_response(e)
 
 
-async def _upload_local_documents(kb, tenant_id, department_fields):
+async def _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token):
     form = await request.form
     files = await request.files
     if "file" not in files:
@@ -610,13 +630,32 @@ async def _upload_local_documents(kb, tenant_id, department_fields):
         except (json.JSONDecodeError, TypeError):
             parser_config_override = None
 
-    err, files = await thread_pool_exec(
-        FileService.upload_document, kb, file_objs, tenant_id,
-        parent_path=form.get("parent_path"),
-        parser_config_override=parser_config_override,
-        department_fields=department_fields,
-        storage_tenant_id=kb.tenant_id,
-    )
+    try:
+        incoming_bytes = sum(_get_upload_file_size(file_obj) for file_obj in file_objs)
+    except (OSError, ValueError) as exc:
+        return get_error_data_result(message=f"无法读取上传文件大小：{exc}", code=RetCode.DATA_ERROR)
+
+    def upload_operation():
+        return FileService.upload_document(
+            kb,
+            file_objs,
+            tenant_id,
+            parent_path=form.get("parent_path"),
+            parser_config_override=parser_config_override,
+            department_fields=department_fields,
+            storage_tenant_id=kb.tenant_id,
+        )
+
+    try:
+        err, files = await thread_pool_exec(
+            KnowledgeStorageQuotaService.run_with_quota,
+            kb.tenant_id,
+            incoming_bytes,
+            ruoyi_token,
+            upload_operation,
+        )
+    except KnowledgeStorageQuotaError as exc:
+        return _knowledge_storage_quota_error_response(exc)
     if err:
         msg = "\n".join(err)
         logging.error(msg)
@@ -635,6 +674,21 @@ async def _upload_local_documents(kb, tenant_id, department_fields):
 
     renamed_doc_list = [map_doc_keys_with_run_status(doc, run_status="0") for doc in files]
     return get_result(data=renamed_doc_list)
+
+
+def _get_upload_file_size(file_obj) -> int:
+    stream = getattr(file_obj, "stream", file_obj)
+    original_position = stream.tell()
+    try:
+        stream.seek(0, os.SEEK_END)
+        return int(stream.tell())
+    finally:
+        stream.seek(original_position)
+
+
+def _knowledge_storage_quota_error_response(exc: KnowledgeStorageQuotaError):
+    data = exc.status.to_dict() if isinstance(exc, KnowledgeStorageQuotaExceededError) else None
+    return get_result(code=RetCode.DATA_ERROR, message=str(exc), data=data)
 
 
 @manager.route("/datasets/<dataset_id>/documents", methods=["GET"])  # noqa: F821
@@ -1416,14 +1470,15 @@ def _run_sync(user_id:str, req):
                 cancel_all_task_of(doc_id)
             else:
                 return RetCode.DATA_ERROR, "Cannot cancel a task that is not in RUNNING status"
-        if all([rerun_with_delete, str(doc.run) == TaskStatus.DONE.value]):
-            DocumentService.clear_chunk_num_when_rerun(doc_id)
-
-        DocumentService.update_by_id(doc_id, info)
         if req.get("delete", False):
+            TaskArtifactCleanupService.cleanup_document_artifacts(
+                doc_id,
+                doc_tenant_id,
+                doc.kb_id,
+                reset_counters=True,
+            )
             TaskService.filter_delete([Task.doc_id == doc_id])
-            if settings.docStoreConn.index_exist(search.index_name(doc_tenant_id), doc.kb_id):
-                settings.docStoreConn.delete({"doc_id": doc_id}, search.index_name(doc_tenant_id), doc.kb_id)
+        DocumentService.update_by_id(doc_id, info)
 
         if str(req["run"]) == TaskStatus.RUNNING.value:
             if req.get("apply_kb"):
@@ -1525,17 +1580,20 @@ async def parse_documents(tenant_id, dataset_id):
                     continue
 
                 info = {"run": str(TaskStatus.RUNNING.value), "progress": 0}
-                # If re-running a completed document, clear previous chunks
+                # If re-running a completed document, clear previous status text.
                 if str(doc.run) == TaskStatus.DONE.value:
-                    DocumentService.clear_chunk_num_when_rerun(doc.id)
                     info["progress_msg"] = ""
                     info["chunk_num"] = 0
                     info["token_num"] = 0
 
-                DocumentService.update_by_id(doc_id, info)
+                TaskArtifactCleanupService.cleanup_document_artifacts(
+                    doc_id,
+                    kb.tenant_id,
+                    doc.kb_id,
+                    reset_counters=True,
+                )
                 TaskService.filter_delete([Task.doc_id == doc_id])
-                if settings.docStoreConn.index_exist(search.index_name(kb.tenant_id), doc.kb_id):
-                    settings.docStoreConn.delete({"doc_id": doc_id}, search.index_name(kb.tenant_id), doc.kb_id)
+                DocumentService.update_by_id(doc_id, info)
 
                 doc_dict = doc.to_dict()
                 DocumentService.run(kb.tenant_id, doc_dict, kb_table_num_map)
@@ -1643,6 +1701,12 @@ async def stop_parse_documents(tenant_id, dataset_id):
                     continue
 
                 cancel_all_task_of(doc_id)
+                TaskArtifactCleanupService.cleanup_document_artifacts(
+                    doc_id,
+                    kb.tenant_id,
+                    doc.kb_id,
+                    reset_counters=True,
+                )
                 DocumentService.update_by_id(
                     doc_id,
                     {
@@ -1651,9 +1715,6 @@ async def stop_parse_documents(tenant_id, dataset_id):
                         "chunk_num": 0,
                     },
                 )
-                index_name = search.index_name(kb.tenant_id)
-                if settings.docStoreConn.index_exist(index_name, doc.kb_id):
-                    settings.docStoreConn.delete({"doc_id": doc.id}, index_name, doc.kb_id)
                 success_count += 1
 
             result = {"success_count": success_count}

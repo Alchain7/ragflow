@@ -47,6 +47,7 @@ from api.db.services.file_service import FileService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.pipeline_operation_log_service import PipelineOperationLogService
 from api.db.services.task_service import CANVAS_DEBUG_DOC_ID, TaskService, queue_dataflow
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from api.db.services.user_service import TenantService, UserService
 from api.db.services.user_canvas_version import UserCanvasVersionService
 from api.utils.api_utils import (
@@ -1025,8 +1026,6 @@ async def reset_agent(agent_id, tenant_id):
 @login_required
 @add_tenant_id_to_kwargs
 async def rerun_agent(tenant_id):
-    from rag.nlp import search
-
     req = await get_request_json()
     doc = PipelineOperationLogService.get_documents_info(req["id"])
     if not doc:
@@ -1035,12 +1034,12 @@ async def rerun_agent(tenant_id):
     if 0 < doc["progress"] < 1:
         return get_data_error_result(message=f"`{doc['name']}` is processing...")
 
-    if settings.docStoreConn.index_exist(search.index_name(tenant_id), doc["kb_id"]):
-        settings.docStoreConn.delete({"doc_id": doc["id"]}, search.index_name(tenant_id), doc["kb_id"])
+    TaskArtifactCleanupService.cleanup_document_artifacts(
+        doc["id"], tenant_id, doc["kb_id"], reset_counters=True
+    )
     doc["progress_msg"] = ""
     doc["chunk_num"] = 0
     doc["token_num"] = 0
-    DocumentService.clear_chunk_num_when_rerun(doc["id"])
     DocumentService.update_by_id(doc["id"], doc)
     TaskService.filter_delete([Task.doc_id == doc["id"]])
 

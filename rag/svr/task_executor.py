@@ -77,7 +77,8 @@ from common.constants import LLMType, ParserType, PipelineTaskType
 from api.db.services.document_service import DocumentService
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.llm_service import LLMBundle
-from api.db.services.task_service import TaskService, has_canceled, CANVAS_DEBUG_DOC_ID, GRAPH_RAPTOR_FAKE_DOC_ID
+from api.db.services.task_service import TaskService, has_canceled, cancel_all_task_of, CANVAS_DEBUG_DOC_ID, GRAPH_RAPTOR_FAKE_DOC_ID
+from api.db.services.task_artifact_cleanup_service import PARSE_TASK_TYPES, TaskArtifactCleanupService
 from api.db.services.file2document_service import File2DocumentService
 from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type, get_model_config_from_provider_instance, get_model_config_from_provider_instance_with_fallback
 from common.versions import get_ragflow_version
@@ -363,6 +364,7 @@ async def build_chunks(task, progress_callback):
             logging.warning("Failed to persist PDF outline for doc %s: %s", task["doc_id"], e)
 
     docs = []
+    image_candidate_ids = set()
     doc = {"doc_id": task["doc_id"], "kb_id": str(task["kb_id"])}
     if task["pagerank"]:
         doc[PAGERANK_FLD] = int(task["pagerank"])
@@ -370,6 +372,7 @@ async def build_chunks(task, progress_callback):
 
     @timeout(60)
     async def upload_to_minio(document, chunk):
+        d = None
         try:
             d = copy.deepcopy(document)
             d.update(chunk)
@@ -386,23 +389,42 @@ async def build_chunks(task, progress_callback):
                 d["img_id"] = ""
                 docs.append(d)
                 return
+            image_candidate_ids.add(f"{task['kb_id']}-{d['id']}")
             await image2id(d, partial(settings.STORAGE_IMPL.put, tenant_id=task["tenant_id"]), d["id"], task["kb_id"])
             docs.append(d)
         except Exception:
-            logging.exception("Saving image of chunk {}/{}/{} got exception".format(task["location"], task["name"], d["id"]))
+            chunk_id = d.get("id", "unknown") if isinstance(d, dict) else "unknown"
+            logging.exception("Saving image of chunk {}/{}/{} got exception".format(task["location"], task["name"], chunk_id))
             raise
 
     tasks = []
     for ck in cks:
         tasks.append(asyncio.create_task(upload_to_minio(doc, ck)))
+
+    async def persist_uploaded_image_ids():
+        image_ids = sorted(
+            image_candidate_ids
+            | {str(document["img_id"]) for document in docs if document.get("img_id")}
+        )
+        if not image_ids:
+            return
+        try:
+            await thread_pool_exec(TaskService.update_image_ids, task["id"], " ".join(image_ids))
+        except Exception:
+            await thread_pool_exec(TaskArtifactCleanupService.delete_image_ids, image_ids, task["kb_id"])
+            raise
+
     try:
         await asyncio.gather(*tasks, return_exceptions=False)
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         logging.error(f"MINIO PUT({task['name']}) got exception: {e}")
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await persist_uploaded_image_ids()
         raise
+
+    await persist_uploaded_image_ids()
 
     el = timer() - st
     logging.info("MINIO PUT({}) cost {:.3f} s".format(task["name"], el))
@@ -1233,7 +1255,7 @@ async def run_raptor_for_kb(row, kb_parser_config, chat_mdl, embd_mdl, vector_si
 async def delete_image(kb_id, chunk_id):
     try:
         async with minio_limiter:
-            settings.STORAGE_IMPL.delete(kb_id, chunk_id)
+            settings.STORAGE_IMPL.rm(kb_id, chunk_id)
     except Exception:
         logging.exception(f"Deleting image of chunk {chunk_id} got exception")
         raise
@@ -1666,23 +1688,34 @@ async def do_handle_task(task):
     finally:
         if toc_thread is not None and not toc_thread.done():
             toc_thread.cancel()
-        if has_canceled(task_id):
+        if has_canceled(task_id) and task_type in PARSE_TASK_TYPES:
             try:
-                exists = await thread_pool_exec(
-                    settings.docStoreConn.index_exist,
-                    search.index_name(task_tenant_id),
+                ret = await thread_pool_exec(
+                    TaskArtifactCleanupService.cleanup_document_artifacts,
+                    task_doc_id,
+                    task_tenant_id,
                     task_dataset_id,
+                    reset_counters=True,
                 )
-                if exists:
-                    ret = await thread_pool_exec(
-                        settings.docStoreConn.delete,
-                        {"doc_id": task_doc_id},
-                        search.index_name(task_tenant_id),
-                        task_dataset_id,
-                    )
-                    get_recording_context().save_func_return_value("docStoreConn.delete", ret)
+                get_recording_context().save_func_return_value("cleanup_document_artifacts", ret)
             except Exception as e:
-                logging.exception(f"Remove doc({task_doc_id}) from docStore failed when task({task_id}) canceled, exception: {e}")
+                logging.exception(f"Cleanup artifacts for doc({task_doc_id}) failed when task({task_id}) canceled, exception: {e}")
+
+
+async def cleanup_parse_task_artifacts(task: dict, *, cancel_siblings: bool = False) -> None:
+    task_type = task.get("task_type", "")
+    doc_id = task.get("doc_id", "")
+    if task_type not in PARSE_TASK_TYPES or doc_id in (CANVAS_DEBUG_DOC_ID, GRAPH_RAPTOR_FAKE_DOC_ID):
+        return
+    if cancel_siblings:
+        cancel_all_task_of(doc_id)
+    await thread_pool_exec(
+        TaskArtifactCleanupService.cleanup_document_artifacts,
+        doc_id,
+        task["tenant_id"],
+        task["kb_id"],
+        reset_counters=True,
+    )
 
 
 async def handle_task():
@@ -1724,6 +1757,10 @@ async def handle_task():
         DONE_TASKS += 1
         CURRENT_TASKS.pop(task_id, None)
         logging.info(f"handle_task canceled for task {task_id}: {getattr(e, 'msg', str(e))}")
+        try:
+            await cleanup_parse_task_artifacts(task)
+        except Exception:
+            logging.exception("Failed to clean canceled task artifacts for task %s", task_id)
     except Exception as e:
         FAILED_TASKS += 1
         CURRENT_TASKS.pop(task_id, None)
@@ -1736,6 +1773,10 @@ async def handle_task():
         except Exception as e:
             logging.exception(f"[Exception]: {str(e)}")
             pass
+        try:
+            await cleanup_parse_task_artifacts(task, cancel_siblings=True)
+        except Exception:
+            logging.exception("Failed to clean failed task artifacts for task %s", task_id)
         logging.exception(f"handle_task got exception for task {json.dumps(task)}")
     finally:
         if not task.get("dataflow_id", ""):
@@ -1773,6 +1814,15 @@ async def report_status():
     # Register the executor in Redis
     REDIS_CONN.sadd("TASKEXE", CONSUMER_NAME)
     redis_lock = RedisDistributedLock("clean_task_executor", lock_value=CONSUMER_NAME, timeout=60)
+    artifact_cleanup_interval = max(0, int(os.environ.get("FAILED_TASK_CLEANUP_INTERVAL_SECONDS", "300")))
+    artifact_cleanup_grace = max(0, int(os.environ.get("FAILED_TASK_CLEANUP_GRACE_SECONDS", "300")))
+    artifact_cleanup_batch = max(1, int(os.environ.get("FAILED_TASK_CLEANUP_BATCH_SIZE", "100")))
+    artifact_cleanup_lock = RedisDistributedLock(
+        "clean_failed_task_artifacts",
+        lock_value=CONSUMER_NAME,
+        timeout=max(60, artifact_cleanup_interval),
+    )
+    last_artifact_cleanup_at = 0.0
 
     while True:
         now = datetime.now()
@@ -1839,6 +1889,42 @@ async def report_status():
                 logging.warning(f"Failed to clean other executors: {e}")
             finally:
                 redis_lock.release()
+
+        if artifact_cleanup_interval and now_ts - last_artifact_cleanup_at >= artifact_cleanup_interval:
+            cleanup_lock_acquired = False
+            try:
+                cleanup_lock_acquired = artifact_cleanup_lock.acquire()
+                if cleanup_lock_acquired:
+                    candidates = await thread_pool_exec(
+                        TaskArtifactCleanupService.get_failed_candidates,
+                        artifact_cleanup_grace,
+                        artifact_cleanup_batch,
+                    )
+                    cleaned_docs = set()
+                    for candidate in candidates:
+                        doc_id = candidate["doc_id"]
+                        if doc_id in cleaned_docs:
+                            continue
+                        try:
+                            cancel_all_task_of(doc_id)
+                            await thread_pool_exec(
+                                TaskArtifactCleanupService.cleanup_document_artifacts,
+                                doc_id,
+                                candidate["tenant_id"],
+                                candidate["kb_id"],
+                                reset_counters=True,
+                            )
+                            cleaned_docs.add(doc_id)
+                        except Exception:
+                            logging.exception("Scheduled artifact cleanup failed for doc %s", doc_id)
+                    if cleaned_docs:
+                        logging.info("Scheduled artifact cleanup completed for %d failed documents", len(cleaned_docs))
+            except Exception:
+                logging.exception("Scheduled failed-task artifact cleanup failed")
+            finally:
+                last_artifact_cleanup_at = now_ts
+                if cleanup_lock_acquired:
+                    artifact_cleanup_lock.release()
         await asyncio.sleep(30)
 
 

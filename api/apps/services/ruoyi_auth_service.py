@@ -1,5 +1,6 @@
 import os
 from typing import Any, Mapping
+from urllib.parse import quote
 
 import requests
 
@@ -109,6 +110,20 @@ class RuoyiAuthClient:
             timeout=self.timeout,
         )
         return self._decode_response(response)
+
+    def get_system_config(self, config_key: str, token: str) -> Any:
+        encoded_key = quote(str(config_key or "").strip(), safe="")
+        if not encoded_key:
+            raise RuoyiAuthError("RuoYi system config key cannot be empty")
+        response = self.session.get(
+            self._url(f"/system/config/configKey/{encoded_key}"),
+            headers=self._headers(token),
+            timeout=self.timeout,
+        )
+        payload = self._decode_response(response)
+        if payload.get("data") is not None:
+            return payload.get("data")
+        return payload.get("msg")
 
     def logout(self, token: str) -> None:
         response = self.session.delete(

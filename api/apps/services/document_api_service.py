@@ -18,6 +18,7 @@ import logging
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from api.utils import validation_utils
 from common import settings
 from common.constants import TaskStatus
@@ -116,33 +117,20 @@ def reset_document_for_reparse(doc, tenant_id, parser_id=None, pipeline_id=None)
     if pipeline_id is not None:
         update_fields["pipeline_id"] = pipeline_id
 
-    # Update document
+    try:
+        TaskArtifactCleanupService.cleanup_document_artifacts(
+            doc.id,
+            tenant_id,
+            doc.kb_id,
+            reset_counters=True,
+        )
+    except Exception as e:
+        logging.error("Failed to clean document artifacts before reparse: %s", e)
+        return get_error_data_result(message="Failed to clean existing document artifacts")
+
     e = DocumentService.update_by_id(doc.id, update_fields)
     if not e:
         return get_error_data_result(message="Document not found!")
-
-    # Delete chunks from document store
-    if doc.token_num > 0:
-        try:
-            e = DocumentService.increment_chunk_num(
-                doc.id,
-                doc.kb_id,
-                doc.token_num * -1,
-                doc.chunk_num * -1,
-                doc.process_duration * -1,
-            )
-        except LookupError:
-            return get_error_data_result(message="Document not found!")
-        if not e:
-            return get_error_data_result(message="Document not found!")
-        settings.docStoreConn.delete({"doc_id": doc.id}, search.index_name(tenant_id), doc.kb_id)
-
-    # Delete chunk images
-    try:
-        DocumentService.delete_chunk_images(doc, tenant_id)
-    except Exception as e:
-        logging.error(f"error when delete chunk images:{e}")
-
     return None
 
 

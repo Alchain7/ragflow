@@ -29,7 +29,7 @@ import xxhash
 from peewee import fn
 
 from api.db import KNOWLEDGEBASE_FOLDER_NAME, SKILLS_FOLDER_NAME, FileType
-from api.db.db_models import DB, Document, File, File2Document, Knowledgebase, Task
+from api.db.db_models import DB, Document, File, File2Document, Knowledgebase
 from api.db.services import duplicate_name
 from api.db.services.common_service import CommonService
 from api.db.services.department_service import UserDepartmentService
@@ -39,7 +39,6 @@ from common.misc_utils import get_uuid
 from common.ssrf_guard import assert_url_is_safe
 from common.constants import TaskStatus, FileSource, ParserType, MAXIMUM_PAGE_NUMBER
 from api.db.services.knowledgebase_service import KnowledgebaseService
-from api.db.services.task_service import TaskService
 from api.utils.file_utils import filename_type, read_potential_broken_pdf, sanitize_path, storage_object_key, thumbnail_img
 from rag.llm.cv_model import GptV4
 from common import settings
@@ -653,7 +652,6 @@ class FileService(CommonService):
 
                 b, n = File2DocumentService.get_storage_address(doc_id=doc_id)
 
-                TaskService.filter_delete([Task.doc_id == doc_id])
                 if not DocumentService.remove_document(doc, tenant_id):
                     raise Exception("Database error (Document removal)!")
 

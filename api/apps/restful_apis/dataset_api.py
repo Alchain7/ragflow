@@ -41,6 +41,8 @@ from api.utils.validation_utils import (
     validate_and_parse_request_args,
 )
 from api.apps.services import dataset_api_service
+from api.apps.services.knowledge_storage_quota_service import KnowledgeStorageQuotaError, KnowledgeStorageQuotaService
+from common.misc_utils import thread_pool_exec
 
 
 def _current_ruoyi_token():
@@ -100,6 +102,22 @@ def _retrieval_exception_error(error, request_id=None):
     if "not_found" in message or "index_not_found" in message or "index is not ready" in message:
         return _retrieval_error(50302, "INDEX_NOT_READY", "知识库索引尚未完成", 503, True, request_id=request_id)
     return _retrieval_error(50301, "SERVICE_UNAVAILABLE", "检索服务暂时不可用", 503, True, request_id=request_id)
+
+
+@manager.route("/datasets/storage-quota", methods=["GET"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def get_storage_quota(tenant_id):
+    """Return the current user's self-created knowledge-base storage quota."""
+    try:
+        status = await thread_pool_exec(
+            KnowledgeStorageQuotaService.get_status,
+            tenant_id,
+            _current_ruoyi_token(),
+        )
+        return get_result(data=status.to_dict())
+    except KnowledgeStorageQuotaError as exc:
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
 
 
 @manager.route("/datasets/tags/aggregation", methods=["GET"])  # noqa: F821

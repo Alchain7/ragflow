@@ -1351,20 +1351,19 @@ RAGFlow 原逻辑容易把“无知识库聊天”也带入 RAG Prompt，导致�
 | `VITE_SHOW_UNIFIED_AUTH_TEST_LOGIN` | 测试登录按钮只在明确开启时显示。 |
 | Chrome 86 polyfill | 兼容现场旧浏览器，避免白屏和样式异常。 |
 | 图片 fetch + blob URL | 跨网和鉴权环境下仍能显示聊天引用图片。 |
-| editor 上传权限 | RuoYi `editor` 角色可以维护知识库资料。 |
+| 普通用户知识库管理 | 所有已登录用户都能创建并维护自己的知识库；被分享对象是否可写由 ACL `editor/viewer` 决定。 |
 | 只读知识库判断 | 被分享知识库只读，不能靠隐藏按钮代替后端权限。 |
 
 需要记住的前端权限判断：
 
 ```text
 canUploadKnowledgeFiles(userInfo)
-  -> admin
-  -> editor
-  -> permissions 中包含 upload
+  -> 当前存在有效登录用户
 
 canWriteKnowledgeBase(dataset, currentTenantId)
-  -> 不是 readonly
-  -> 是 owner / self / tenant_id 命中当前用户
+  -> 优先读取 can_edit
+  -> access_level 是 owner / editor
+  -> 旧接口缺字段时再按 owner / self / tenant_id 兜底
 ```
 
 这两个条件经常一起出现：用户有上传能力，不代表可以修改别人的知识库；知识库是自己的，但用户角色没有上传能力，也不应展示上传入口。
@@ -1435,10 +1434,240 @@ location 由 doc_id / file_id 通过 storage_object_key 生成
 1. 前端仓库是 `D:\code\workspace\kx-yjqw`，不是 `ragflow-main\web`。
 2. 普通 RAGFlow 业务请求主凭证是 RAGFlow 本地 `access_token`，不是 RuoYi token。
 3. `ruoyi_access_token` 不是没用，它用于需要继续调用 RuoYi 的场景，比如 RuoYi 登出或目录联动。
-4. `editor` 可以上传资料，但仍不能修改别人分享给自己的只读知识库。
+4. 所有已登录用户都可以维护自己的知识库；ACL `editor` 可以维护被分享知识库，ACL `viewer` 仍然只读。
 5. ACL viewer 可以看文档，但不能修改文档元数据。
 6. 文件的 `name` 和 `location` 不能再混用。
 7. 长文件名扩展涉及数据库迁移和索引策略，上线前必须确认迁移执行成功。
 8. Chrome 86 兼容是现场约束，不是单纯前端优化。
 
 一句话总结：这一轮改动把企业统一认证的用户入口、RAGFlow 自己的业务登录态、知识库维护权限、旧浏览器兼容、跨网图片展示和长文件名存储稳定性都串了起来；核心目标是让系统在现场环境里可登录、可维护、可展示、可长期保存数据。
+
+## 2026-07-17 补充：Dify 检索、两级 ACL、兼容索引和多 Embedding 总体逻辑
+
+### 一、本阶段形成的总体架构
+
+本阶段不再把 RAGFlow 只看成一个“知识库后台”，而是明确为企业 AI 的检索和权限执行层：
+
+```text
+统一认证 / RuoYi
+  -> 用户、角色、部门来源
+  -> RAGFlow 影子用户和 ACL 主体
+
+Dify
+  -> 编排工作流、Agent 和回答流程
+  -> 使用短期 rfx_ token 调 RAGFlow 正式检索接口
+
+RAGFlow
+  -> 文档解析、向量化、检索、重排
+  -> 知识库和文档权限最终判断
+  -> 返回稳定 Chunk、来源、图片和预览
+```
+
+一句话：RuoYi 负责“你是谁”，RAGFlow 负责“你能查什么、能改什么”，Dify 负责“拿检索结果怎样组织业务流程和回答”。
+
+### 二、Dify 调用 RAGFlow 的完整认证链路
+
+生产链路：
+
+```text
+Dify 持有 RuoYi JWT
+  -> POST /api/v1/auth/token/exchange
+  -> RAGFlow 重新确认并同步 RuoYi 用户
+  -> 返回短期 rfx_ token
+  -> Dify 调 /api/v1/datasets/search
+  -> RAGFlow 执行知识库 ACL、文档 ACL、模型和检索
+```
+
+为什么不让 Dify 长期直接使用 RuoYi token：
+
+1. RuoYi token 属于统一认证体系，不应该被所有 RAGFlow 内部逻辑长期依赖。
+2. `rfx_` token 生命周期短，泄露后的风险窗口更小。
+3. 每次交换都是一次身份同步点，角色、部门变更可以进入 RAGFlow。
+4. RAGFlow 可以为 Dify 提供独立、稳定的错误码，不依赖 RuoYi 文案。
+
+关键字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `access_token` | Token 交换返回的短期 RAGFlow token。 |
+| `expires_in` | token 有效秒数，默认 300 秒。 |
+| `X-Request-ID` | Dify 生成并传入，RAGFlow 成功和失败响应都回传。 |
+| `error_code` | 稳定业务错误标识，例如 `TOKEN_EXPIRED`、`NO_ACCESSIBLE_DATASET`。 |
+| `retryable` | Dify 是否应该自动重试。 |
+
+### 三、正式检索接口的职责边界
+
+正式接口：
+
+```text
+POST /api/v1/datasets/search
+POST /api/v1/datasets/{dataset_id}/search
+```
+
+这两个接口不只是“检索测试”页面的后端，而是生产接口。它们内部必须完成：
+
+1. 请求参数校验。
+2. 用户和知识库 ACL 交集。
+3. 文档级 ACL 和请求 `doc_ids` 交集。
+4. 普通角色兼容知识库映射。
+5. Metadata Filter。
+6. Embedding、关键词召回、rerank 和可选 KG。
+7. 多模型结果合并、去重、排序和响应规范化。
+8. Request ID、错误码和重试语义。
+
+因此没有单独增加 `/datasets/search/access-check`。如果 Dify 先调用 access-check 再调用正式检索，两次请求之间权限可能变化，而且容易维护出两套规则。正确做法是正式接口自己做权限判断。
+
+### 四、Chunk 响应为什么要做标准化
+
+RAGFlow 原生检索结果更偏内部实现，例如使用 `chunk_id`、`kb_id`、`docnm_kwd`、`content_with_weight`、`similarity`。Dify 需要稳定、直观的字段，因此增加标准字段，同时暂时保留原字段兼容旧调用方。
+
+标准 Chunk：
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 切片 ID。 |
+| `dataset_id/dataset_name` | 知识库 ID 和名称。 |
+| `document_id/document_name` | 文档 ID 和展示名称。 |
+| `content` | 用于回答的切片正文。 |
+| `score` | 0 至 1 的最终相关度。 |
+| `metadata` | 文档业务字段和辅助过滤信息。 |
+| `positions` | 切片在文档中的位置。 |
+| `image_ids` | 切片关联图片。 |
+
+必须记住的契约：
+
+- `chunks`、`doc_aggs`、`labels` 永远是数组。
+- 没有标签时是 `labels: []`，不能返回 `null`。
+- 结果按分数降序，同一个 Chunk 去重。
+- 图片、预览和 Metadata 也必须执行同一文档 ACL，不能只保护主检索接口。
+
+### 五、知识库权限从“所有者/只读”升级为三级
+
+当前有效权限模型：
+
+| 权限 | 能做什么 |
+| --- | --- |
+| `owner` | 内容、配置、ACL 全部可管理。 |
+| `editor` | 可以维护知识库内容和配置，包括上传、解析、删除、文档状态和元数据；不能修改 ACL。 |
+| `viewer` | 只能查看、下载和检索，可限制到指定 `document_ids`。 |
+
+需要区分两个概念：
+
+```text
+全局角色：admin / editor / common
+知识库权限：owner / editor / viewer
+```
+
+- 全局 `common` 也可以创建自己的知识库，创建后就是 owner。
+- 全局角色不直接决定某一个知识库能否修改。
+- 某个知识库是否可写，最终看 owner 或该知识库 ACL `editor`。
+- RuoYi admin 额外承担平台管理和 ACL 管理职责。
+
+后端返回给前端的最终字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `access_level` | `owner/editor/viewer`。 |
+| `can_edit` | owner 或 editor 为 `true`。 |
+| `readonly` | `not can_edit`。 |
+| `creator` | 创建人。 |
+| `shared_by` | 分享来源。 |
+
+### 六、为什么普通角色需要兼容索引
+
+场景：
+
+```text
+admin/editor 使用个人 Embedding 创建知识库
+  -> 分享给 common 用户或普通部门
+  -> common 没有这个个人模型的调用权限
+  -> ACL 有权限，但查询时无法生成同向量空间的 Query Vector
+```
+
+不能简单把平台模型直接用于原索引，因为不同 Embedding 的向量维度和空间含义可能不同。正确做法是重新解析、重新向量化：
+
+```text
+原知识库
+  -> 选择平台 Embedding 和解析配置
+  -> 后台复制文档对象
+  -> 建立隐藏兼容知识库
+  -> 重新解析和向量化
+  -> common 查询时映射到兼容知识库
+```
+
+同步状态：
+
+| 状态 | 含义 |
+| --- | --- |
+| `not_required` | 原库已用平台模型，或没有普通角色分享。 |
+| `pending` | 需要同步，或原知识库在上次同步后发生变化。 |
+| `syncing` | 正在复制、解析和向量化。 |
+| `ready` | 兼容索引可供普通角色查询。 |
+| `failed` | 同步或解析失败，需要查看 `error`。 |
+
+这套兼容索引不是数据备份，而是同一份业务资料在另一个允许普通角色使用的向量空间中的检索副本。
+
+### 七、多个知识库使用不同 Embedding 时如何查询
+
+不能把问题只用第一个 Embedding 编码后查询所有知识库。当前逻辑按 Embedding 分组：
+
+```text
+所选知识库
+  -> 按 embd_id 分组
+  -> 每组使用对应 Embedding 编码问题
+  -> 每组独立召回
+  -> 有 rerank：统一重排
+  -> 无 rerank：组内分数 min-max 归一化
+  -> 合并、去重、排序
+```
+
+专业建议：
+
+1. 混合 Embedding 只是“可以工作”，不代表不同模型原始相似度天然可比较。
+2. 生产环境多模型混检应优先配置 rerank。
+3. 混合 Embedding 时暂不启用依赖单一向量空间的 KG、reasoning 和向量补引用路径。
+4. 前端知识检索工作台目前仍限制同一 Embedding；聊天允许混合 Embedding。后端能力和前端产品策略要分别理解。
+
+### 八、聊天切换为什么必须把选择放进每次请求
+
+之前知识库或模型切换无效，根本原因是界面状态、聊天持久化对象和 Completion 运行时对象可能不同步。
+
+现在采用双重保证：
+
+1. 用户切换知识库或模型时 PATCH 当前聊天，保存持久配置。
+2. 发送每一条消息时再次携带当前 `dataset_ids` 和可选 `llm_id`。
+3. 后端本次 Completion 临时覆盖 `dia.kb_ids`，并重新计算 Prompt 模式和模型实例。
+
+因此即使缓存刷新或 PATCH 尚未完全反映，当前消息仍使用用户此刻看到的选择。
+
+### 九、前端知识检索状态为什么按用户隔离
+
+前端将检索范围和设置保存在：
+
+```text
+ragflow:knowledge-search:v1:{userKey}
+```
+
+保存内容：
+
+- 已选知识库快照。
+- 检索设置。
+- 内部搜索应用 ID。
+
+这样做的原因：
+
+1. 用户刷新页面后保留工作范围。
+2. 多用户共用浏览器时不会互相继承知识库选择。
+3. 快速连续选择通过版本号和串行同步防止旧请求覆盖新状态。
+4. 内部搜索应用被删除后可以自动恢复，不把失效 ID 永久保存在客户端。
+
+### 十、这次问题排查得到的工程结论
+
+1. 503 不一定是 ES 或 Embedding 服务不可用；必须看完整堆栈。此次根因是 ES 查询构造中的 `AssertionError`。
+2. 不要使用 `assert` 校验可由请求或运行时组合产生的表达式结构，生产环境应做显式兼容和错误处理。
+3. 接口成功但字段类型不稳定，仍然会被 Dify 判定失败；JSON 契约和检索结果同样重要。
+4. Request ID 必须贯穿调用方、Nginx、RAGFlow 响应和异常日志。
+5. 平台默认 Embedding 与知识库实际建索引 Embedding 不一致时，不能直接替换查询模型；必须重建索引或使用兼容索引。
+6. 这次 ES 查询和响应修复不改变历史向量，因此旧数据迁移脚本不需要为此修改。
+
+一句话总结：当前系统已经形成“RuoYi 身份来源、RAGFlow 权限与检索执行、Dify 业务编排、前端负责范围选择和体验控制”的完整边界；后续优化命中率时，应继续在文档解析、切片、召回、rerank 和评测上推进，但不能绕开模型空间一致性和文档级权限这两条底线。

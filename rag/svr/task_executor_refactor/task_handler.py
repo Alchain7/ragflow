@@ -38,6 +38,7 @@ from api.db.joint_services.tenant_model_service import (
 )
 from api.db.services.llm_service import LLMBundle
 from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID
+from api.db.services.task_artifact_cleanup_service import PARSE_TASK_TYPES, TaskArtifactCleanupService
 from common.constants import LLMType
 from common.exceptions import TaskCanceledException
 from common.connection_utils import timeout
@@ -94,24 +95,23 @@ class TaskHandler:
             task_tenant_id = self._task_context.tenant_id
             task_dataset_id = self._task_context.kb_id
             task_doc_id = self._task_context.doc_id
-            if self._task_context.has_canceled_func(task_id):
+            if (
+                self._task_context.has_canceled_func(task_id)
+                and self._task_context.task_type in PARSE_TASK_TYPES
+                and task_doc_id not in (CANVAS_DEBUG_DOC_ID, GRAPH_RAPTOR_FAKE_DOC_ID)
+            ):
                 try:
-                    exists = await thread_pool_exec(
-                        settings.docStoreConn.index_exist,
-                        search.index_name(task_tenant_id),
+                    ret = await thread_pool_exec(
+                        TaskArtifactCleanupService.cleanup_document_artifacts,
+                        task_doc_id,
+                        task_tenant_id,
                         task_dataset_id,
+                        reset_counters=True,
                     )
-                    if exists:
-                        ret = await thread_pool_exec(
-                            settings.docStoreConn.delete,
-                            {"doc_id": task_doc_id},
-                            search.index_name(task_tenant_id),
-                            task_dataset_id,
-                        )
-                        self._task_context.recording_context.save_func_return_value("docStoreConn.delete", ret)
+                    self._task_context.recording_context.save_func_return_value("cleanup_document_artifacts", ret)
                 except Exception as e:
                     logging.exception(
-                        f"Remove doc({task_doc_id}) from docStore failed when task({task_id}) canceled, exception: {e}")
+                        f"Cleanup artifacts for doc({task_doc_id}) failed when task({task_id}) canceled, exception: {e}")
 
     @timeout(60 * 60 * 3, 1)
     async def handle(self) -> None:
