@@ -163,6 +163,27 @@ def signal_handler(sig, frame):
     sys.exit(0)
 
 
+def _env_enabled(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _check_torch_for_startup():
+    if _env_enabled("RAGFLOW_ENABLE_TORCH_AUTO_INSTALL", False):
+        settings.check_and_install_torch()
+        return
+
+    try:
+        import torch.cuda
+
+        settings.PARALLEL_DEVICES = torch.cuda.device_count()
+        logging.info(f"found {settings.PARALLEL_DEVICES} gpus")
+    except Exception:
+        logging.info("can't import package 'torch'")
+
+
 def set_progress(task_id, from_page=0, to_page=-1, prog=None, msg="Processing..."):
     try:
         if prog is not None and prog < 0:
@@ -1960,8 +1981,11 @@ async def main():
     logging.info(f"RAGFlow ingestion version: {get_ragflow_version()}")
     logging.info(f"ENABLE_DRY_RUN_COMPARISON: {os.environ.get('ENABLE_DRY_RUN_COMPARISON', '0')}")
     show_configs()
+    logging.info("Initializing RAGFlow task settings...")
     settings.init_settings()
-    settings.check_and_install_torch()
+    logging.info("RAGFlow task settings initialized.")
+    logging.info("Checking torch availability for task executor startup...")
+    _check_torch_for_startup()
     logging.info(f"default embedding config: {settings.EMBEDDING_CFG}")
     settings.print_rag_settings()
     if sys.platform != "win32":
