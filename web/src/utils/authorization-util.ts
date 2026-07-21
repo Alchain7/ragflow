@@ -1,6 +1,11 @@
-import { Authorization, Token, UserInfo } from '@/constants/authorization';
+import {
+  Authorization,
+  RuoyiToken,
+  Token,
+  UserInfo,
+} from '@/constants/authorization';
 import { getSearchValue } from './common-util';
-const KeySet = [Authorization, Token, UserInfo];
+const KeySet = [Authorization, Token, UserInfo, RuoyiToken];
 
 const storage = {
   getAuthorization: () => {
@@ -11,6 +16,9 @@ const storage = {
   },
   getUserInfo: () => {
     return localStorage.getItem(UserInfo);
+  },
+  getRuoyiToken: () => {
+    return localStorage.getItem(RuoyiToken);
   },
   getUserInfoObject: () => {
     const userInfoStr = localStorage.getItem(UserInfo);
@@ -26,6 +34,9 @@ const storage = {
     const valueStr = typeof value !== 'string' ? JSON.stringify(value) : value;
     localStorage.setItem(UserInfo, valueStr);
   },
+  setRuoyiToken: (value: string) => {
+    localStorage.setItem(RuoyiToken, value);
+  },
   setItems: (pairs: Record<string, string>) => {
     Object.entries(pairs).forEach(([key, value]) => {
       localStorage.setItem(key, value);
@@ -33,6 +44,9 @@ const storage = {
   },
   removeAuthorization: () => {
     localStorage.removeItem(Authorization);
+  },
+  removeRuoyiToken: () => {
+    localStorage.removeItem(RuoyiToken);
   },
   removeAll: () => {
     KeySet.forEach((x) => {
@@ -54,6 +68,11 @@ export const getAuthorization = () => {
     : storage.getAuthorization() || '';
 
   return authorization;
+};
+
+export const getRuoyiAuthorization = () => {
+  const token = storage.getRuoyiToken();
+  return token ? `Bearer ${token}` : '';
 };
 
 export default storage;

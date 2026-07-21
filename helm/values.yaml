@@ -86,6 +86,11 @@ ragflow:
   # https://ragflow.io/docs/dev/configurations#service-configuration
   service_conf:
 
+  # Browser-readable runtime settings. Changes take effect after the workload
+  # reloads; Docker Compose uses conf/runtime-config.json directly.
+  runtime_config:
+    difyConsoleApiUrl: "http://192.168.0.104:5001"
+
   # Optional yaml formatted override for the
   # llm_factories.json file inside the RAGFlow
   # container.

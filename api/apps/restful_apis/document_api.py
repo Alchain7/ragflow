@@ -41,7 +41,7 @@ from api.db.db_models import Task
 from api.db.services.department_service import MissingDepartmentError, UserDepartmentService
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
-from api.db.services.file_service import FileService
+from api.db.services.file_service import ExcelRowLimitExceededError, FileService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.task_service import TaskService, cancel_all_task_of
@@ -654,6 +654,8 @@ async def _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token)
             ruoyi_token,
             upload_operation,
         )
+    except ExcelRowLimitExceededError as exc:
+        return get_error_data_result(message=str(exc), code=RetCode.ARGUMENT_ERROR)
     except KnowledgeStorageQuotaError as exc:
         return _knowledge_storage_quota_error_response(exc)
     if err:

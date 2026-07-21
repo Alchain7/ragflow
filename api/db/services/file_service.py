@@ -16,10 +16,12 @@
 import asyncio
 import base64
 import logging
+import os
 import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from typing import Union
 
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 import xxhash
 from peewee import fn
+from python_calamine import load_workbook
 
 from api.db import KNOWLEDGEBASE_FOLDER_NAME, SKILLS_FOLDER_NAME, FileType
 from api.db.db_models import DB, Document, File, File2Document, Knowledgebase
@@ -44,9 +47,84 @@ from rag.llm.cv_model import GptV4
 from common import settings
 
 
+DEFAULT_EXCEL_RAG_MAX_ROWS = 10_000
+EXCEL_RAG_MAX_ROWS_ENV = "RAGFLOW_EXCEL_RAG_MAX_ROWS"
+EXCEL_SUFFIXES = {".xls", ".xlsx"}
+
+
+class ExcelRowLimitExceededError(ValueError):
+    def __init__(self, limit: int):
+        self.limit = limit
+        super().__init__(
+            f"当前 Excel 数据量超过 {limit:,} 行，不适合按知识库文档解析。"
+                "大数据量结构化数据请使用数据库管理，并用 API 访问。"
+        )
+
+
 class FileService(CommonService):
     # Service class for managing file operations and storage
     model = File
+
+    @staticmethod
+    def get_excel_rag_max_rows() -> int:
+        raw_limit = os.getenv(EXCEL_RAG_MAX_ROWS_ENV, str(DEFAULT_EXCEL_RAG_MAX_ROWS))
+        try:
+            return max(0, int(raw_limit))
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid %s=%r. Falling back to %s.",
+                EXCEL_RAG_MAX_ROWS_ENV,
+                raw_limit,
+                DEFAULT_EXCEL_RAG_MAX_ROWS,
+            )
+            return DEFAULT_EXCEL_RAG_MAX_ROWS
+
+    @staticmethod
+    def _is_excel_document(filename: str | None) -> bool:
+        return Path(str(filename or "")).suffix.lower() in EXCEL_SUFFIXES
+
+    @staticmethod
+    def _count_effective_excel_rows(blob: bytes, row_limit: int) -> int | None:
+        """Count non-empty rows across all sheets, stopping once the limit is exceeded."""
+        workbook = None
+        try:
+            workbook = load_workbook(BytesIO(blob))
+            row_count = 0
+            for sheet_name in workbook.sheet_names:
+                for row in workbook.get_sheet_by_name(sheet_name).iter_rows():
+                    if not any(cell not in (None, "") for cell in row):
+                        continue
+                    row_count += 1
+                    if row_count > row_limit:
+                        return row_count
+            return row_count
+        except Exception as exc:
+            # Preserve existing parser behavior for corrupt or unsupported workbooks.
+            logger.warning("Unable to inspect Excel row count: %s", exc)
+            return None
+        finally:
+            if workbook is not None:
+                workbook.close()
+
+    @classmethod
+    def _preload_excel_uploads(cls, file_objs) -> dict[int, bytes]:
+        """Validate Excel uploads before any document, task, or object is created."""
+        row_limit = cls.get_excel_rag_max_rows()
+        if row_limit <= 0:
+            return {}
+
+        preloaded_blobs = {}
+        for file_obj in file_objs:
+            filename = getattr(file_obj, "filename", None)
+            if not cls._is_excel_document(filename):
+                continue
+
+            blob = file_obj.read()
+            row_count = cls._count_effective_excel_rows(blob, row_limit)
+            if row_count is not None and row_count > row_limit:
+                raise ExcelRowLimitExceededError(row_limit)
+            preloaded_blobs[id(file_obj)] = blob
+        return preloaded_blobs
 
     @classmethod
     @DB.connection_context()
@@ -467,6 +545,7 @@ class FileService(CommonService):
         storage_tenant_id: str | None = None,
     ):
         department_fields = UserDepartmentService.required_department_fields(user_id, department_fields)
+        preloaded_excel_blobs = self._preload_excel_uploads(file_objs)
         storage_tenant_id = storage_tenant_id or user_id
         root_folder = self.get_root_folder(storage_tenant_id)
         pf_id = root_folder["id"]
@@ -500,7 +579,9 @@ class FileService(CommonService):
                         user_msg = "Existing document id collision with another knowledge base; skipping update."
                         err.append(file.filename + ": " + user_msg)
                         continue
-                    blob = file.read()
+                    blob = preloaded_excel_blobs.get(id(file))
+                    if blob is None:
+                        blob = file.read()
                     # Connector-supplied fingerprint (e.g. xxhash128(S3 ETag))
                     # takes precedence: for connector-sourced docs the bypass
                     # path uses the fingerprint as content_hash, so reverting
@@ -532,7 +613,9 @@ class FileService(CommonService):
                 while settings.STORAGE_IMPL.obj_exist(kb.id, location):
                     location += "_"
 
-                blob = file.read()
+                blob = preloaded_excel_blobs.get(id(file))
+                if blob is None:
+                    blob = file.read()
                 if filetype == FileType.PDF.value:
                     blob = read_potential_broken_pdf(blob)
                 settings.STORAGE_IMPL.put(kb.id, location, blob)
@@ -566,6 +649,8 @@ class FileService(CommonService):
 
                 FileService.add_file_from_kb(doc, kb_folder["id"], kb.tenant_id)
                 files.append((doc, blob))
+            except ExcelRowLimitExceededError:
+                raise
             except Exception as e:
                 err.append(file.filename + ": " + str(e))
 

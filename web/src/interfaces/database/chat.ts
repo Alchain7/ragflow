@@ -87,6 +87,17 @@ export interface IDialog {
   can_write_chat_config_personal?: boolean;
 }
 
+export interface IDifyVisibleApp {
+  id: string;
+  name: string;
+  agent_type: string | null;
+  service_api_url: string;
+  api_enabled: boolean;
+  has_api_key: boolean;
+  api_key_count: number;
+  callable: boolean;
+}
+
 export interface IChatConfigResponse {
   scope: ChatConfigSource | 'effective';
   source: ChatConfigSource;

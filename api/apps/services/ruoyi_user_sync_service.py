@@ -84,7 +84,17 @@ def extract_ruoyi_user_profile(payload: Mapping[str, Any]) -> RuoyiUserProfile:
     if ancestors is None:
         ancestors = _get_first(dept, "ancestors", "deptAncestors", "dept_ancestors")
 
-    id_card = normalize_id_card(_get_first(sys_user, "userName", "user_name", "username"))
+    id_card = normalize_id_card(
+        _get_first(
+            sys_user,
+            "idcard",
+            "idCard",
+            "id_card",
+            "userName",
+            "user_name",
+            "username",
+        )
+    )
     profile = RuoyiUserProfile(
         ruoyi_user_id=_str_or_empty(_get_first(sys_user, "userId", "user_id", "userid")),
         id_card=id_card,

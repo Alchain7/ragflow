@@ -64,6 +64,11 @@ spec:
           - mountPath: /etc/nginx/nginx.conf
             subPath: nginx.conf
             name: nginx-config-volume
+          {{- with .Values.ragflow.runtime_config }}
+          - mountPath: /ragflow/conf/runtime-config.json
+            subPath: runtime-config.json
+            name: service-conf-volume
+          {{- end }}
           {{- with .Values.ragflow.service_conf }}
           - mountPath: /ragflow/conf/local.service_conf.yaml
             subPath: local.service_conf.yaml

@@ -215,6 +215,7 @@ export default {
 
   // next chat
   fetchExternalChatInfo: (id: string) => `${restAPIv1}/chatbots/${id}/info`,
+  difyVisibleApps: `${restAPIv1}/dify/apps`,
 
   // file manager
   listFile: `${restAPIv1}/files`,

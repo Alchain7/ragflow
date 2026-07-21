@@ -5,8 +5,9 @@ import '../tailwind.css';
 import App from './app';
 import './global.less';
 import { initLanguage } from './locales/config';
+import { loadDifyRuntimeConfig } from './utils/dify-util';
 
-initLanguage().then(() => {
+Promise.all([initLanguage(), loadDifyRuntimeConfig()]).then(() => {
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <Inspector keys={['alt', 'c']} onInspectElement={gotoVSCode} />

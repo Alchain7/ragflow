@@ -4,6 +4,10 @@ kind: ConfigMap
 metadata:
   name: ragflow-service-config
 data:
+  {{- with .Values.ragflow.runtime_config }}
+  runtime-config.json: |
+    {{- . | toPrettyJson | nindent 4 }}
+  {{- end }}
   {{- with .Values.ragflow.service_conf }}
   local.service_conf.yaml: |
     {{- . | toYaml | nindent 4 }}
@@ -30,6 +34,12 @@ data:
         gzip_types text/plain application/javascript application/x-javascript text/css application/xml text/javascript application/x-httpd-php image/jpeg image/gif image/png;
         gzip_vary on;
         gzip_disable "MSIE [1-6]\.";
+
+        location = /conf/runtime-config.json {
+            alias /ragflow/conf/runtime-config.json;
+            default_type application/json;
+            add_header Cache-Control "no-store, no-cache, must-revalidate";
+        }
 
         location ~ ^/api/v1/admin {
             proxy_pass http://localhost:9381;

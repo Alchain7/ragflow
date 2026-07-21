@@ -43,6 +43,7 @@ services:
       # - ./nginx/proxy.conf:/etc/nginx/proxy.conf
       # - ./nginx/nginx.conf:/etc/nginx/nginx.conf
       - ./service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template
+      - ../conf/runtime-config.json:/ragflow/conf/runtime-config.json:ro
       - ./entrypoint.sh:/ragflow/entrypoint.sh
     env_file: .env
     networks:
@@ -91,6 +92,7 @@ services:
       # - ./nginx/proxy.conf:/etc/nginx/proxy.conf
       # - ./nginx/nginx.conf:/etc/nginx/nginx.conf
       - ./service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template
+      - ../conf/runtime-config.json:/ragflow/conf/runtime-config.json:ro
       - ./entrypoint.sh:/ragflow/entrypoint.sh
     env_file: .env
     networks:

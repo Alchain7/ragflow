@@ -75,6 +75,7 @@ export const useLogin = () => {
         const { data } = res;
         const authorization = response.headers.get(Authorization);
         const token = data.access_token;
+        const ruoyiToken = data.ruoyi_access_token;
         const userInfo = {
           avatar: data.avatar,
           name: data.name || data.nickname,
@@ -86,6 +87,11 @@ export const useLogin = () => {
           userInfo: JSON.stringify(userInfo),
           Token: token,
         });
+        if (ruoyiToken) {
+          authorizationUtil.setRuoyiToken(ruoyiToken);
+        } else {
+          authorizationUtil.removeRuoyiToken();
+        }
       }
       return res.code;
     },

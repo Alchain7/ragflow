@@ -6,6 +6,7 @@ import {
   IClientConversation,
   IConversation,
   IDialog,
+  IDifyVisibleApp,
   IExternalChatInfo,
 } from '@/interfaces/database/chat';
 import {
@@ -14,6 +15,7 @@ import {
 } from '@/interfaces/request/chat';
 import i18n from '@/locales/config';
 import { useGetSharedChatSearchParams } from '@/pages/next-chats/hooks/use-send-shared-message';
+import { listVisibleDifyApps } from '@/services/dify-service';
 import chatService from '@/services/next-chat-service';
 import api from '@/utils/api';
 import { buildMessageListWithUuid } from '@/utils/chat';
@@ -49,6 +51,7 @@ export const enum ChatApiAction {
   FetchRelatedQuestions = 'fetchRelatedQuestions',
   UploadAndParse = 'upload_and_parse',
   FetchExternalChatInfo = 'fetchExternalChatInfo',
+  FetchDifyVisibleApps = 'fetchDifyVisibleApps',
   Feedback = 'feedback',
   CreateSharedConversation = 'createSharedConversation',
 }
@@ -62,6 +65,25 @@ export const useGetChatSearchParams = () => {
       currentQueryParameters.get(ChatSearchParams.ConversationId) || '',
     isNew: currentQueryParameters.get(ChatSearchParams.isNew) || '',
   };
+};
+
+export const useFetchDifyVisibleApps = () => {
+  const {
+    data,
+    isFetching: loading,
+    refetch,
+  } = useQuery<{ apps: IDifyVisibleApp[]; total: number }>({
+    queryKey: [ChatApiAction.FetchDifyVisibleApps],
+    initialData: { apps: [], total: 0 },
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    queryFn: async () => {
+      const { data } = await listVisibleDifyApps();
+      return data?.data ?? { apps: [], total: 0 };
+    },
+  });
+
+  return { data, loading, refetch };
 };
 
 export const useFetchChatList = () => {
