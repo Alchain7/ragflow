@@ -14,9 +14,9 @@
 #  limitations under the License.
 #
 
-import hashlib
 import json
 import logging
+import re
 import time
 
 from quart import Response, g, request
@@ -26,9 +26,14 @@ from api.apps.services.dify_app_service import (
     DifyVisibleAppsError,
     get_app_parameters,
     list_visible_apps,
-    send_app_chat_message,
+    open_app_chat_stream,
+    stop_app_task,
+    upload_app_file,
 )
-from api.apps.services.ruoyi_auth_service import strip_bearer_prefix
+from api.apps.services.ruoyi_auth_service import (
+    resolve_ruoyi_user_from_token,
+    strip_bearer_prefix,
+)
 from api.db.services.conversation_service import ConversationService
 from api.db.services.dialog_service import DialogService
 from api.utils.api_utils import (
@@ -51,60 +56,96 @@ _SERVER_MANAGED_DIFY_INPUTS = (
 logger = logging.getLogger(__name__)
 
 
-def _token_log_metadata(token: str) -> tuple[bool, int, str]:
-    normalized = strip_bearer_prefix(token)
-    if not normalized:
-        return False, 0, ""
-    return (
-        True,
-        len(normalized),
-        hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12],
-    )
-
-
-def _current_ruoyi_token() -> str:
+async def _current_ruoyi_token() -> str:
     x_ruoyi_authorization = request.headers.get(
         "X-RuoYi-Authorization", ""
     ) or request.headers.get("X-Ruoyi-Authorization", "")
-    authorization = request.headers.get("Authorization", "")
     context_token = str(getattr(g, "ruoyi_token", "") or "")
-    selected_source = "X-RuoYi-Authorization" if x_ruoyi_authorization else "g.ruoyi_token"
-    selected_token = strip_bearer_prefix(x_ruoyi_authorization or context_token)
+    supplied_token = strip_bearer_prefix(x_ruoyi_authorization)
+    authenticated_token = strip_bearer_prefix(context_token)
 
-    x_present, x_length, x_digest = _token_log_metadata(x_ruoyi_authorization)
-    auth_present, auth_length, auth_digest = _token_log_metadata(authorization)
-    context_present, context_length, context_digest = _token_log_metadata(context_token)
-    selected_present, selected_length, selected_digest = _token_log_metadata(selected_token)
-    logger.info(
-        "Dify RuoYi token audit: method=%s path=%s source=%s "
-        "x_present=%s x_length=%d x_sha256_prefix=%s "
-        "authorization_present=%s authorization_length=%d authorization_sha256_prefix=%s "
-        "context_present=%s context_length=%d context_sha256_prefix=%s "
-        "selected_present=%s selected_length=%d selected_sha256_prefix=%s "
-        "x_matches_authorization=%s authorization_matches_context=%s",
-        request.method,
-        request.path,
-        selected_source,
-        x_present,
-        x_length,
-        x_digest,
-        auth_present,
-        auth_length,
-        auth_digest,
-        context_present,
-        context_length,
-        context_digest,
-        selected_present,
-        selected_length,
-        selected_digest,
-        (not x_present or not auth_present or x_digest == auth_digest),
-        (not auth_present or not context_present or auth_digest == context_digest),
-    )
-    return selected_token
+    if authenticated_token:
+        if supplied_token and supplied_token != authenticated_token:
+            raise DifyVisibleAppsError(
+                "X-RuoYi-Authorization does not belong to the authenticated user",
+                http_status=403,
+                error_code="RUOYI_TOKEN_USER_MISMATCH",
+                retryable=False,
+            )
+        return authenticated_token
+
+    if not supplied_token:
+        raise DifyVisibleAppsError(
+            "RuoYi token is required",
+            http_status=401,
+            error_code="RUOYI_TOKEN_REQUIRED",
+            retryable=False,
+        )
+
+    try:
+        resolved_user, _payload = await thread_pool_exec(
+            resolve_ruoyi_user_from_token, supplied_token
+        )
+    except Exception as exc:
+        raise DifyVisibleAppsError(
+            "RuoYi token is invalid or expired",
+            http_status=401,
+            error_code="RUOYI_TOKEN_INVALID",
+            retryable=False,
+        ) from exc
+
+    expected_ragflow_id = str(current_user.id)
+    expected_ruoyi_id = str(getattr(current_user, "ruoyi_user_id", "") or "")
+    resolved_ragflow_id = str(getattr(resolved_user, "id", "") or "")
+    resolved_ruoyi_id = str(getattr(resolved_user, "ruoyi_user_id", "") or "")
+    if resolved_ragflow_id != expected_ragflow_id and (
+        not expected_ruoyi_id or resolved_ruoyi_id != expected_ruoyi_id
+    ):
+        raise DifyVisibleAppsError(
+            "X-RuoYi-Authorization does not belong to the authenticated user",
+            http_status=403,
+            error_code="RUOYI_TOKEN_USER_MISMATCH",
+            retryable=False,
+        )
+    return supplied_token
 
 
 def _current_dify_console_api_url() -> str:
-    return request.headers.get("X-Dify-Console-Api-Url", "")
+    # The destination is server-managed and re-read from runtime-config.json.
+    return ""
+
+
+def _trace_session_id(session_id: str = "", message_id: str = "") -> str:
+    supplied = str(request.headers.get("X-Trace-Session-Id", "") or "").strip()
+    context_parts = [part for part in (session_id, message_id) if part]
+    candidate = supplied or "-".join(context_parts) or str(request.path)
+    return re.sub(r"[^A-Za-z0-9_.:-]+", "-", candidate)[:200]
+
+
+def _dify_error_response(
+    exc: DifyVisibleAppsError,
+    *,
+    code_suffix: int,
+    trace_session_id: str = "",
+):
+    return get_integration_error_result(
+        code=exc.http_status * 100 + code_suffix,
+        error_code=exc.error_code,
+        message=str(exc),
+        http_status=exc.http_status,
+        retryable=exc.retryable,
+        request_id=exc.request_id,
+        upstream_status=exc.upstream_status,
+        upstream_code=exc.upstream_code,
+        trace_session_id=trace_session_id or None,
+    )
+
+
+def _next_stream_event(events):
+    try:
+        return True, next(events)
+    except StopIteration:
+        return False, None
 
 
 def _current_agent_context_inputs() -> dict[str, str]:
@@ -200,19 +241,14 @@ def _persist_dify_chat_result(
 @login_required(integration_errors=True)
 async def list_dify_visible_apps():
     try:
+        ruoyi_token = await _current_ruoyi_token()
         apps = await thread_pool_exec(
             list_visible_apps,
-            _current_ruoyi_token(),
+            ruoyi_token,
             _current_dify_console_api_url(),
         )
     except DifyVisibleAppsError as exc:
-        return get_integration_error_result(
-            code=exc.http_status * 100 + 1,
-            error_code=exc.error_code,
-            message=str(exc),
-            http_status=exc.http_status,
-            retryable=exc.retryable,
-        )
+        return _dify_error_response(exc, code_suffix=1)
     except Exception:
         return get_integration_error_result(
             code=50301,
@@ -232,21 +268,16 @@ async def list_dify_visible_apps():
 @login_required(integration_errors=True)
 async def get_dify_app_parameters(app_id):
     try:
+        ruoyi_token = await _current_ruoyi_token()
         configuration = await thread_pool_exec(
             get_app_parameters,
             app_id,
-            _current_ruoyi_token(),
+            ruoyi_token,
             _current_dify_console_api_url(),
             server_managed_variables=_SERVER_MANAGED_DIFY_INPUTS,
         )
     except DifyVisibleAppsError as exc:
-        return get_integration_error_result(
-            code=exc.http_status * 100 + 3,
-            error_code=exc.error_code,
-            message=str(exc),
-            http_status=exc.http_status,
-            retryable=exc.retryable,
-        )
+        return _dify_error_response(exc, code_suffix=3)
     except Exception:
         return get_integration_error_result(
             code=50303,
@@ -273,38 +304,28 @@ async def chat_with_dify_app(app_id):
     chat_id = str(req.get("chat_id") or "")
     session_id = str(req.get("session_id") or "")
     message_id = str(req.get("message_id") or "")
+    trace_session_id = _trace_session_id(session_id, message_id)
 
     try:
-        result = await thread_pool_exec(
-            send_app_chat_message,
+        ruoyi_token = await _current_ruoyi_token()
+        stream = await thread_pool_exec(
+            open_app_chat_stream,
             app_id,
             query,
             user_id,
             str(req.get("conversation_id") or ""),
-            inputs=req.get("inputs"),
+            req.get("inputs"),
+            req.get("files"),
             trusted_inputs=_current_agent_context_inputs(),
-            ruoyi_token=_current_ruoyi_token(),
+            ruoyi_token=ruoyi_token,
             console_api_url=_current_dify_console_api_url(),
-        )
-        await thread_pool_exec(
-            _persist_dify_chat_result,
-            chat_id=chat_id,
-            session_id=session_id,
-            message_id=message_id,
-            user_id=user_id,
-            app_id=app_id,
-            query=query,
-            answer=result["answer"],
-            dify_conversation_id=result["conversation_id"],
-            dify_mode=result["mode"],
+            trace_session_id=trace_session_id,
         )
     except DifyVisibleAppsError as exc:
-        return get_integration_error_result(
-            code=exc.http_status * 100 + 2,
-            error_code=exc.error_code,
-            message=str(exc),
-            http_status=exc.http_status,
-            retryable=exc.retryable,
+        return _dify_error_response(
+            exc,
+            code_suffix=2,
+            trace_session_id=trace_session_id,
         )
     except Exception:
         return get_integration_error_result(
@@ -316,8 +337,117 @@ async def chat_with_dify_app(app_id):
         )
 
     async def response_stream():
-        yield f"data: {json.dumps({'code': 0, 'message': 'success', 'data': {'answer': result['answer'], 'dify_app_id': app_id, 'dify_conversation_id': result['conversation_id'], 'dify_mode': result['mode'], 'final': True, 'id': message_id, 'session_id': session_id, 'chat_id': chat_id, 'reference': {'chunks': [], 'doc_aggs': []}}}, ensure_ascii=False)}\n\n"
-        yield 'data: {"code":0,"message":"success","data":true}\n\n'
+        answer = ""
+        metadata = {
+            "conversation_id": "",
+            "task_id": "",
+            "message_id": "",
+            "workflow_run_id": "",
+            "request_id": "",
+            "status": "",
+        }
+        completed = False
+        try:
+            while True:
+                has_event, event = await thread_pool_exec(
+                    _next_stream_event, stream.events
+                )
+                if not has_event:
+                    break
+                event_answer = str(event.get("answer") or "")
+                event_final = bool(event.get("final"))
+                for key in metadata:
+                    if event.get(key):
+                        metadata[key] = str(event[key])
+
+                if event_answer:
+                    answer = (
+                        event_answer
+                        if answer and event_answer.startswith(answer)
+                        else answer + event_answer
+                    )
+                    payload = {
+                        "answer": event_answer,
+                        "dify_app_id": app_id,
+                        "dify_conversation_id": metadata["conversation_id"],
+                        "dify_mode": stream.mode,
+                        "final": False,
+                        "id": message_id,
+                        "session_id": session_id,
+                        "chat_id": chat_id,
+                        "reference": {"chunks": [], "doc_aggs": []},
+                        **{key: value for key, value in metadata.items() if value},
+                    }
+                    yield f"data: {json.dumps({'code': 0, 'message': 'success', 'data': payload}, ensure_ascii=False)}\n\n"
+
+                if event_final:
+                    completed = True
+                    break
+
+            if not completed or not answer:
+                raise DifyVisibleAppsError(
+                    "Dify app stream ended before a complete answer was received",
+                    http_status=502,
+                    error_code="DIFY_APP_STREAM_INCOMPLETE",
+                    retryable=True,
+                )
+
+            await thread_pool_exec(
+                _persist_dify_chat_result,
+                chat_id=chat_id,
+                session_id=session_id,
+                message_id=message_id,
+                user_id=user_id,
+                app_id=app_id,
+                query=query,
+                answer=answer,
+                dify_conversation_id=metadata["conversation_id"],
+                dify_mode=stream.mode,
+            )
+            final_payload = {
+                "answer": "",
+                "dify_app_id": app_id,
+                "dify_conversation_id": metadata["conversation_id"],
+                "dify_mode": stream.mode,
+                "final": True,
+                "id": message_id,
+                "session_id": session_id,
+                "chat_id": chat_id,
+                "reference": {"chunks": [], "doc_aggs": []},
+                **{key: value for key, value in metadata.items() if value},
+            }
+            yield f"data: {json.dumps({'code': 0, 'message': 'success', 'data': final_payload}, ensure_ascii=False)}\n\n"
+            yield 'data: {"code":0,"message":"success","data":true}\n\n'
+        except DifyVisibleAppsError as exc:
+            logger.warning(
+                "Dify stream failed: app_id=%s mode=%s trace_session_id=%s error_code=%s upstream_status=%s",
+                app_id,
+                stream.mode,
+                trace_session_id,
+                exc.error_code,
+                exc.upstream_status,
+            )
+            safe_answer = f"Agent 调用失败：{exc}"
+            payload = {
+                "answer": safe_answer,
+                "dify_app_id": app_id,
+                "dify_mode": stream.mode,
+                "final": False,
+                "id": message_id,
+                "session_id": session_id,
+                "chat_id": chat_id,
+                "error_code": exc.error_code,
+                "retryable": exc.retryable,
+                "request_id": exc.request_id or metadata["request_id"],
+                "trace_session_id": trace_session_id,
+                "reference": {"chunks": [], "doc_aggs": []},
+            }
+            yield f"data: {json.dumps({'code': exc.http_status * 100 + 2, 'message': str(exc), 'data': payload}, ensure_ascii=False)}\n\n"
+            yield 'data: {"code":0,"message":"success","data":true}\n\n'
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                await thread_pool_exec(close)
 
     response = Response(response_stream(), mimetype="text/event-stream")
     response.headers["Cache-Control"] = "no-cache"
@@ -325,3 +455,93 @@ async def chat_with_dify_app(app_id):
     response.headers["X-Accel-Buffering"] = "no"
     response.headers["Content-Type"] = "text/event-stream; charset=utf-8"
     return response
+
+
+@manager.route("/dify/apps/<app_id>/files/upload", methods=["POST"])  # noqa: F821
+@login_required(integration_errors=True)
+async def upload_dify_app_file(app_id):
+    trace_session_id = _trace_session_id()
+    try:
+        ruoyi_token = await _current_ruoyi_token()
+        uploaded_files = await request.files
+        uploaded = uploaded_files.get("file")
+        if uploaded is None:
+            raise DifyVisibleAppsError(
+                "File is required",
+                http_status=400,
+                error_code="DIFY_APP_FILE_REQUIRED",
+                retryable=False,
+            )
+        content = uploaded.stream.read()
+        if not content:
+            raise DifyVisibleAppsError(
+                "Uploaded file is empty",
+                http_status=400,
+                error_code="DIFY_APP_FILE_EMPTY",
+                retryable=False,
+            )
+        if len(content) > 50 * 1024 * 1024:
+            raise DifyVisibleAppsError(
+                "Uploaded file is too large",
+                http_status=413,
+                error_code="DIFY_APP_FILE_TOO_LARGE",
+                retryable=False,
+            )
+        result = await thread_pool_exec(
+            upload_app_file,
+            app_id,
+            str(current_user.id),
+            str(uploaded.filename or "upload.bin"),
+            content,
+            str(uploaded.content_type or "application/octet-stream"),
+            ruoyi_token=ruoyi_token,
+            console_api_url=_current_dify_console_api_url(),
+            trace_session_id=trace_session_id,
+        )
+        return get_json_result(data=result)
+    except DifyVisibleAppsError as exc:
+        return _dify_error_response(
+            exc, code_suffix=4, trace_session_id=trace_session_id
+        )
+    except Exception:
+        logger.exception("Dify file upload failed: app_id=%s", app_id)
+        return get_integration_error_result(
+            code=50304,
+            error_code="DIFY_APP_FILE_UPLOAD_ERROR",
+            message="Dify app file upload service is temporarily unavailable",
+            http_status=503,
+            retryable=True,
+            trace_session_id=trace_session_id,
+        )
+
+
+@manager.route("/dify/apps/<app_id>/tasks/<task_id>/stop", methods=["POST"])  # noqa: F821
+@login_required(integration_errors=True)
+async def stop_dify_app_task(app_id, task_id):
+    trace_session_id = _trace_session_id()
+    try:
+        ruoyi_token = await _current_ruoyi_token()
+        result = await thread_pool_exec(
+            stop_app_task,
+            app_id,
+            task_id,
+            str(current_user.id),
+            ruoyi_token=ruoyi_token,
+            console_api_url=_current_dify_console_api_url(),
+            trace_session_id=trace_session_id,
+        )
+        return get_json_result(data=result)
+    except DifyVisibleAppsError as exc:
+        return _dify_error_response(
+            exc, code_suffix=5, trace_session_id=trace_session_id
+        )
+    except Exception:
+        logger.exception("Dify stop task failed: app_id=%s", app_id)
+        return get_integration_error_result(
+            code=50305,
+            error_code="DIFY_APP_STOP_ERROR",
+            message="Dify app stop service is temporarily unavailable",
+            http_status=503,
+            retryable=True,
+            trace_session_id=trace_session_id,
+        )

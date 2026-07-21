@@ -260,20 +260,28 @@ def get_integration_error_result(
     http_status: int,
     retryable: bool = False,
     request_id: str | None = None,
+    upstream_status: int | None = None,
+    upstream_code: str | int | None = None,
+    trace_session_id: str | None = None,
 ):
     """Build the stable error contract used by external retrieval clients."""
     if request_id is None and has_request_context():
         request_id = request.headers.get("X-Request-ID") or request.headers.get("X-Trace-ID")
     request_id = request_id or uuid.uuid4().hex
-    response = _safe_jsonify(
-        {
-            "code": int(code),
-            "error_code": str(error_code),
-            "message": str(message),
-            "request_id": str(request_id),
-            "retryable": bool(retryable),
-        }
-    )
+    payload = {
+        "code": int(code),
+        "error_code": str(error_code),
+        "message": str(message),
+        "request_id": str(request_id),
+        "retryable": bool(retryable),
+    }
+    if upstream_status is not None:
+        payload["upstream_status"] = int(upstream_status)
+    if upstream_code not in (None, ""):
+        payload["upstream_code"] = upstream_code
+    if trace_session_id:
+        payload["trace_session_id"] = str(trace_session_id)
+    response = _safe_jsonify(payload)
     if hasattr(response, "status_code"):
         response.status_code = int(http_status)
         response.headers["X-Request-ID"] = str(request_id)

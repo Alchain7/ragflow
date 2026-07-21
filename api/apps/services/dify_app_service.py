@@ -1,9 +1,9 @@
-import hashlib
 import json
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 from urllib.parse import urlparse
 
 import requests
@@ -23,11 +23,24 @@ class DifyVisibleAppsError(Exception):
         http_status: int = 503,
         error_code: str = "DIFY_VISIBLE_APPS_ERROR",
         retryable: bool = False,
+        upstream_status: int | None = None,
+        upstream_code: str | int | None = None,
+        request_id: str | None = None,
     ):
         super().__init__(message)
         self.http_status = http_status
         self.error_code = error_code
         self.retryable = retryable
+        self.upstream_status = upstream_status
+        self.upstream_code = upstream_code
+        self.request_id = request_id
+
+
+@dataclass
+class DifyAppMessageStream:
+    mode: str
+    events: Iterator[dict[str, Any]]
+    close: Any
 
 
 def _runtime_config_path() -> Path:
@@ -60,17 +73,22 @@ def _runtime_console_api_url() -> str:
     return str(config.get("difyConsoleApiUrl") or "").strip()
 
 
+def _configured_console_api_url() -> str:
+    return (
+        _runtime_console_api_url()
+        or os.getenv("DIFY_CONSOLE_API_URL", "").strip()
+        or os.getenv("DIFY_CONSOLE_API_BASE_URL", "").strip()
+        or os.getenv("DIFY_BASE_URL", "").strip()
+    )
+
+
 def _visible_apps_url(console_api_url: str = "") -> str:
-    base_url = console_api_url.strip() or _runtime_console_api_url()
+    base_url = console_api_url.strip() or _configured_console_api_url()
     if not base_url:
         explicit_url = os.getenv("DIFY_VISIBLE_APPS_URL", "").strip()
         if explicit_url:
             return explicit_url
-        base_url = (
-            os.getenv("DIFY_CONSOLE_API_URL", "").strip()
-            or os.getenv("DIFY_CONSOLE_API_BASE_URL", "").strip()
-            or os.getenv("DIFY_BASE_URL", "").strip()
-        )
+        base_url = _configured_console_api_url()
     if not base_url:
         raise DifyVisibleAppsError(
             "Dify visible apps endpoint is not configured",
@@ -100,19 +118,24 @@ def _log_dify_outbound_request(
     params: Mapping[str, Any] | None = None,
     json_body: Any = None,
 ) -> None:
-    def dumps(value: Any) -> str:
-        try:
-            return json.dumps(value, ensure_ascii=False, default=str)
-        except Exception:
-            return repr(value)
-
-    logger.warning(
-        "Dify outbound request plaintext: method=%s url=%s headers=%s params=%s json_body=%s",
+    parsed = urlparse(url)
+    header_names = sorted(
+        name
+        for name in (headers or {})
+        if name.lower() not in {"authorization", "x-ruoyi-authorization"}
+    )
+    body_fields = sorted(json_body) if isinstance(json_body, Mapping) else []
+    logger.info(
+        "Dify outbound request: method=%s host=%s path=%s header_names=%s "
+        "has_app_authorization=%s has_ruoyi_authorization=%s param_names=%s body_fields=%s",
         method.upper(),
-        url,
-        dumps(dict(headers or {})),
-        dumps(dict(params or {})),
-        dumps(json_body),
+        parsed.hostname or "",
+        parsed.path,
+        header_names,
+        bool((headers or {}).get("Authorization")),
+        bool((headers or {}).get("X-RuoYi-Authorization")),
+        sorted(params or {}),
+        body_fields,
     )
 
 
@@ -249,6 +272,44 @@ def _service_endpoint_url(service_api_url: str, endpoint: str) -> str:
     return f"{base_url}/{endpoint.lstrip('/')}"
 
 
+def _trusted_dify_hosts(console_api_url: str = "") -> set[str]:
+    configured_urls = [
+        console_api_url.strip(),
+        _configured_console_api_url(),
+        os.getenv("DIFY_VISIBLE_APPS_URL", "").strip(),
+    ]
+    configured_urls.extend(
+        value.strip()
+        for value in os.getenv("DIFY_SERVICE_API_ALLOWED_ORIGINS", "").split(",")
+        if value.strip()
+    )
+    configured_hosts = {
+        (urlparse(value).hostname or "").lower()
+        for value in configured_urls
+        if value
+    }
+    return {host for host in configured_hosts if host}
+
+
+def _validate_service_api_url(service_api_url: str, console_api_url: str = "") -> None:
+    parsed = urlparse(str(service_api_url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise DifyVisibleAppsError(
+            "Dify app service API URL is invalid",
+            http_status=502,
+            error_code="DIFY_APP_SERVICE_URL_INVALID",
+            retryable=False,
+        )
+    trusted_hosts = _trusted_dify_hosts(console_api_url)
+    if trusted_hosts and parsed.hostname.lower() not in trusted_hosts:
+        raise DifyVisibleAppsError(
+            "Dify app service API URL is not in the server allowlist",
+            http_status=502,
+            error_code="DIFY_APP_SERVICE_URL_NOT_ALLOWED",
+            retryable=False,
+        )
+
+
 def _service_api_key(app: Mapping[str, Any]) -> str:
     api_keys = app.get("api_keys")
     if not isinstance(api_keys, list):
@@ -259,34 +320,49 @@ def _service_api_key(app: Mapping[str, Any]) -> str:
     )
 
 
-def _upstream_error_code(response) -> str:
+def _upstream_error_payload(response) -> dict[str, Any]:
     try:
         payload = response.json()
     except Exception:
-        return ""
+        return {}
     if not isinstance(payload, Mapping):
-        return ""
+        return {}
 
     error_code = payload.get("code")
-    if not isinstance(error_code, str):
-        return ""
-    normalized = "".join(
-        character
-        for character in error_code.strip()
-        if character.isascii() and (character.isalnum() or character in {"_", "-"})
-    )
-    return normalized[:80]
+    if isinstance(error_code, str):
+        error_code = "".join(
+            character
+            for character in error_code.strip()
+            if character.isascii()
+            and (character.isalnum() or character in {"_", "-"})
+        )[:80]
+    elif not isinstance(error_code, int):
+        error_code = ""
+    request_id = payload.get("request_id")
+    return {
+        "code": error_code,
+        "request_id": str(request_id or "")[:200],
+        "retryable": bool(payload.get("retryable")),
+    }
 
 
-def _service_headers(api_key: str, ruoyi_token: str = "") -> dict[str, str]:
+def _service_headers(
+    api_key: str,
+    ruoyi_token: str = "",
+    *,
+    trace_session_id: str = "",
+    accept: str = "application/json",
+) -> dict[str, str]:
     headers = {
-        "Accept": "application/json",
+        "Accept": accept,
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     token = strip_bearer_prefix(ruoyi_token)
     if token:
         headers["X-RuoYi-Authorization"] = f"Bearer {token}"
+    if trace_session_id:
+        headers["X-Trace-Session-Id"] = str(trace_session_id)[:200]
     return headers
 
 
@@ -333,6 +409,8 @@ def _resolve_service_app(
             retryable=False,
         )
 
+    _validate_service_api_url(str(app.get("service_api_url") or ""), console_api_url)
+
     api_key = _service_api_key(app)
     if not api_key:
         raise DifyVisibleAppsError(
@@ -346,17 +424,27 @@ def _resolve_service_app(
 
 def _decode_service_response(response, operation: str) -> Mapping[str, Any]:
     if response.status_code < 200 or response.status_code >= 300:
-        upstream_error_code = _upstream_error_code(response)
+        upstream_error = _upstream_error_payload(response)
+        upstream_error_code = upstream_error.get("code")
         upstream_error_suffix = (
             f" (Dify error: {upstream_error_code})"
             if upstream_error_code
             else ""
         )
+        public_status = (
+            response.status_code
+            if response.status_code in {400, 401, 403, 404, 409, 429, 502, 503, 504}
+            else 502
+        )
         raise DifyVisibleAppsError(
             f"Dify app {operation} request failed with HTTP {response.status_code}{upstream_error_suffix}",
-            http_status=502,
+            http_status=public_status,
             error_code=f"DIFY_APP_{operation.upper()}_HTTP_ERROR",
-            retryable=response.status_code >= 500,
+            retryable=bool(upstream_error.get("retryable"))
+            or response.status_code in {429, 502, 503, 504},
+            upstream_status=response.status_code,
+            upstream_code=upstream_error_code,
+            request_id=str(upstream_error.get("request_id") or "") or None,
         )
 
     try:
@@ -376,6 +464,110 @@ def _decode_service_response(response, operation: str) -> Mapping[str, Any]:
             retryable=True,
         )
     return payload
+
+
+def _iter_sse_payloads(response) -> Iterator[Mapping[str, Any]]:
+    data_lines: list[str] = []
+    for raw_line in response.iter_lines():
+        line = (
+            raw_line.decode("utf-8", errors="replace")
+            if isinstance(raw_line, bytes)
+            else str(raw_line or "")
+        ).rstrip("\r\n")
+        if not line:
+            if data_lines:
+                raw_data = "\n".join(data_lines).strip()
+                data_lines = []
+                if raw_data and raw_data != "[DONE]":
+                    try:
+                        payload = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        logger.warning("Ignoring invalid Dify SSE payload")
+                    else:
+                        if isinstance(payload, Mapping):
+                            yield payload
+            continue
+        if line.startswith(":") or line.lower().startswith("event: ping"):
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+
+    if data_lines:
+        raw_data = "\n".join(data_lines).strip()
+        if raw_data and raw_data != "[DONE]":
+            try:
+                payload = json.loads(raw_data)
+            except json.JSONDecodeError:
+                logger.warning("Ignoring invalid Dify SSE payload")
+            else:
+                if isinstance(payload, Mapping):
+                    yield payload
+
+
+class _ThinkStreamFilter:
+    def __init__(self):
+        self._pending = ""
+        self._inside_think = False
+
+    def feed(self, value: str, *, final: bool = False) -> str:
+        text = self._pending + str(value or "")
+        self._pending = ""
+        output: list[str] = []
+        while text:
+            lowered = text.lower()
+            if self._inside_think:
+                close_index = lowered.find("</think>")
+                if close_index < 0:
+                    if not final:
+                        self._pending = text[-7:]
+                    return "".join(output)
+                text = text[close_index + len("</think>") :]
+                self._inside_think = False
+                continue
+
+            open_index = lowered.find("<think")
+            if open_index < 0:
+                if final:
+                    output.append(text)
+                else:
+                    keep = min(6, len(text))
+                    output.append(text[:-keep] if keep else text)
+                    self._pending = text[-keep:] if keep else ""
+                return "".join(output)
+
+            output.append(text[:open_index])
+            close_bracket = text.find(">", open_index)
+            if close_bracket < 0:
+                self._pending = text[open_index:]
+                return "".join(output)
+            text = text[close_bracket + 1 :]
+            self._inside_think = True
+        return "".join(output)
+
+
+def _safe_stream_error(event: Mapping[str, Any], operation: str) -> DifyVisibleAppsError:
+    upstream_status = event.get("status")
+    try:
+        upstream_status = int(upstream_status)
+    except (TypeError, ValueError):
+        upstream_status = 502
+    public_status = (
+        upstream_status
+        if upstream_status in {400, 401, 403, 404, 409, 429, 502, 503, 504}
+        else 502
+    )
+    upstream_code = str(event.get("code") or "")[:80]
+    suffix = f" (Dify error: {upstream_code})" if upstream_code else ""
+    return DifyVisibleAppsError(
+        f"Dify app {operation} stream failed{suffix}",
+        http_status=public_status,
+        error_code=f"DIFY_APP_{operation.upper()}_STREAM_ERROR",
+        retryable=bool(event.get("retryable"))
+        or upstream_status in {429, 502, 503, 504},
+        upstream_status=upstream_status,
+        upstream_code=event.get("upstream_code") or upstream_code,
+        request_id=str(event.get("request_id") or "") or None,
+    )
 
 
 def _normalize_app_mode(value: Any) -> str:
@@ -443,6 +635,32 @@ def _sanitize_input_forms(value: Any) -> list[dict[str, Any]]:
     return forms
 
 
+def _sanitize_parameter_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 5:
+        return None
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, list):
+        return [
+            _sanitize_parameter_value(item, depth=depth + 1)
+            for item in value[:100]
+        ]
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in list(value.items())[:100]:
+            normalized_key = str(key)
+            if any(
+                marker in normalized_key.lower()
+                for marker in ("token", "secret", "password", "api_key", "apikey")
+            ):
+                continue
+            result[normalized_key] = _sanitize_parameter_value(
+                item, depth=depth + 1
+            )
+        return result
+    return str(value)
+
+
 def _load_app_configuration(
     app_id: str,
     ruoyi_token: str,
@@ -488,6 +706,10 @@ def _load_app_configuration(
     return app, api_key, {
         "mode": mode,
         "input_forms": _sanitize_input_forms(parameters.get("user_input_form")),
+        "file_upload": _sanitize_parameter_value(parameters.get("file_upload")),
+        "system_parameters": _sanitize_parameter_value(
+            parameters.get("system_parameters")
+        ),
     }
 
 
@@ -593,7 +815,10 @@ def _workflow_answer(result: Mapping[str, Any]) -> str:
             error_code="DIFY_APP_WORKFLOW_BAD_RESPONSE",
             retryable=True,
         )
-    if str(data.get("status") or "").lower() != "succeeded":
+    status = str(data.get("status") or "").lower()
+    if status == "paused":
+        return "流程等待人工处理"
+    if status != "succeeded":
         raise DifyVisibleAppsError(
             "Dify workflow did not complete successfully",
             http_status=502,
@@ -614,20 +839,149 @@ def _workflow_answer(result: Mapping[str, Any]) -> str:
     return json.dumps(outputs, ensure_ascii=False, default=str)
 
 
-def send_app_chat_message(
+def _normalize_dify_files(value: Any) -> list[dict[str, str]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise DifyVisibleAppsError(
+            "Dify app files must be an array",
+            http_status=400,
+            error_code="DIFY_APP_FILES_INVALID",
+            retryable=False,
+        )
+    normalized: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise DifyVisibleAppsError(
+                "Dify app file item is invalid",
+                http_status=400,
+                error_code="DIFY_APP_FILES_INVALID",
+                retryable=False,
+            )
+        file_type = str(item.get("type") or "document").strip().lower()
+        transfer_method = str(item.get("transfer_method") or "").strip().lower()
+        if file_type not in {"document", "image", "audio", "video", "custom"}:
+            raise DifyVisibleAppsError(
+                "Dify app file type is invalid",
+                http_status=400,
+                error_code="DIFY_APP_FILES_INVALID",
+                retryable=False,
+            )
+        if transfer_method == "local_file":
+            upload_file_id = str(item.get("upload_file_id") or "").strip()
+            if not upload_file_id:
+                raise DifyVisibleAppsError(
+                    "Dify uploaded file ID is required",
+                    http_status=400,
+                    error_code="DIFY_APP_FILES_INVALID",
+                    retryable=False,
+                )
+            normalized.append(
+                {
+                    "type": file_type,
+                    "transfer_method": transfer_method,
+                    "upload_file_id": upload_file_id,
+                }
+            )
+        elif transfer_method == "remote_url":
+            remote_url = str(item.get("url") or "").strip()
+            parsed_url = urlparse(remote_url)
+            if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+                raise DifyVisibleAppsError(
+                    "Dify remote file URL is invalid",
+                    http_status=400,
+                    error_code="DIFY_APP_FILES_INVALID",
+                    retryable=False,
+                )
+            normalized.append(
+                {
+                    "type": file_type,
+                    "transfer_method": transfer_method,
+                    "url": remote_url,
+                }
+            )
+        else:
+            raise DifyVisibleAppsError(
+                "Dify app file transfer method is invalid",
+                http_status=400,
+                error_code="DIFY_APP_FILES_INVALID",
+                retryable=False,
+            )
+    return normalized
+
+
+def _map_query_to_workflow_input(
+    inputs: dict[str, Any],
+    query: str,
+    input_forms: list[Mapping[str, Any]],
+) -> dict[str, Any]:
+    if not query:
+        return inputs
+    declared = {
+        str(form.get("variable") or "").strip(): form
+        for form in input_forms
+        if str(form.get("variable") or "").strip()
+    }
+    for candidate in ("query", "question", "text", "input", "prompt"):
+        if candidate in declared and _is_empty_input(inputs.get(candidate)):
+            return {**inputs, candidate: query}
+    empty_text_forms = [
+        variable
+        for variable, form in declared.items()
+        if str(form.get("type") or "").lower()
+        in {"text-input", "paragraph", "textarea"}
+        and _is_empty_input(inputs.get(variable))
+    ]
+    if len(empty_text_forms) == 1:
+        return {**inputs, empty_text_forms[0]: query}
+    if not declared:
+        return {**inputs, "query": query}
+    if any(not _is_empty_input(value) for value in inputs.values()):
+        return inputs
+    raise DifyVisibleAppsError(
+        "Workflow message cannot be mapped to a declared input",
+        http_status=400,
+        error_code="DIFY_WORKFLOW_QUERY_INPUT_UNMAPPED",
+        retryable=False,
+    )
+
+
+def _prepare_app_request(
     app_id: str,
     query: str,
     user: str,
     conversation_id: str = "",
     inputs: Mapping[str, Any] | None = None,
+    files: Any = None,
     *,
     trusted_inputs: Mapping[str, Any] | None = None,
     ruoyi_token: str,
     console_api_url: str = "",
+    trace_session_id: str = "",
     session=None,
-) -> dict[str, str]:
+) -> tuple[str, str, str, dict[str, str], dict[str, Any]]:
+    app, api_key, configuration = _load_app_configuration(
+        app_id,
+        ruoyi_token,
+        console_api_url,
+        session=session,
+    )
+    mode = configuration["mode"]
     normalized_query = str(query or "").strip()
-    if not normalized_query:
+    normalized_inputs = _apply_trusted_inputs(
+        _normalize_inputs(inputs),
+        trusted_inputs,
+        configuration["input_forms"],
+    )
+    if mode == "workflow":
+        normalized_inputs = _map_query_to_workflow_input(
+            normalized_inputs,
+            normalized_query,
+            configuration["input_forms"],
+        )
+    _validate_required_inputs(normalized_inputs, configuration["input_forms"])
+
+    if mode in {"chat", "advanced-chat", "agent-chat", "agent"} and not normalized_query:
         raise DifyVisibleAppsError(
             "Message query is required",
             http_status=400,
@@ -635,27 +989,15 @@ def send_app_chat_message(
             retryable=False,
         )
 
-    app, api_key, configuration = _load_app_configuration(
-        app_id,
-        ruoyi_token,
-        console_api_url,
-        session=session,
-    )
-    normalized_inputs = _apply_trusted_inputs(
-        _normalize_inputs(inputs),
-        trusted_inputs,
-        configuration["input_forms"],
-    )
-    _validate_required_inputs(normalized_inputs, configuration["input_forms"])
-
-    mode = configuration["mode"]
     body: dict[str, Any] = {
         "inputs": normalized_inputs,
-        "response_mode": "blocking",
+        "response_mode": "streaming",
         "user": str(user or "ragflow-user"),
     }
-    endpoint = ""
-    operation = ""
+    normalized_files = _normalize_dify_files(files)
+    if normalized_files:
+        body["files"] = normalized_files
+
     if mode in {"chat", "advanced-chat", "agent-chat", "agent"}:
         endpoint = "chat-messages"
         operation = "chat"
@@ -665,62 +1007,372 @@ def send_app_chat_message(
     elif mode == "completion":
         endpoint = "completion-messages"
         operation = "completion"
+        if normalized_query:
+            body["query"] = normalized_query
     else:
         endpoint = "workflows/run"
         operation = "workflow"
 
+    headers = _service_headers(
+        api_key,
+        ruoyi_token,
+        trace_session_id=trace_session_id,
+        accept="text/event-stream",
+    )
+    url = _service_endpoint_url(str(app.get("service_api_url") or ""), endpoint)
+    _log_dify_outbound_request("POST", url, headers=headers, json_body=body)
+    return mode, operation, url, headers, body
+
+
+def _stream_metadata(event: Mapping[str, Any], current: dict[str, Any]) -> None:
+    data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
+    values = {
+        "task_id": event.get("task_id"),
+        "conversation_id": event.get("conversation_id"),
+        "message_id": event.get("message_id") or event.get("id"),
+        "workflow_run_id": event.get("workflow_run_id")
+        or data.get("workflow_run_id")
+        or data.get("id"),
+        "request_id": event.get("request_id"),
+    }
+    for key, value in values.items():
+        if value:
+            current[key] = str(value)
+
+
+def _workflow_stream_answer(event: Mapping[str, Any]) -> tuple[str, str]:
+    data = event.get("data")
+    if not isinstance(data, Mapping):
+        raise DifyVisibleAppsError(
+            "Dify workflow stream response is invalid",
+            http_status=502,
+            error_code="DIFY_APP_WORKFLOW_BAD_RESPONSE",
+            retryable=True,
+        )
+    status = str(data.get("status") or event.get("status") or "").lower()
+    if status == "paused":
+        return "流程等待人工处理", status
+    if status != "succeeded":
+        raise DifyVisibleAppsError(
+            "Dify workflow did not complete successfully",
+            http_status=502,
+            error_code="DIFY_APP_WORKFLOW_FAILED",
+            retryable=False,
+            upstream_code=str(data.get("error") or "")[:80] or None,
+            request_id=str(event.get("request_id") or "") or None,
+        )
+    return _workflow_answer({"data": data}), status
+
+
+def _iter_app_stream_events(
+    response,
+    *,
+    mode: str,
+    operation: str,
+) -> Iterator[dict[str, Any]]:
+    metadata: dict[str, Any] = {}
+    think_filter = _ThinkStreamFilter()
+    emitted_answer = False
+    emitted_final = False
+    observed_events: list[str] = []
+    observed_key_sets: set[tuple[str, ...]] = set()
+    try:
+        for event in _iter_sse_payloads(response):
+            _stream_metadata(event, metadata)
+            event_name = str(event.get("event") or "").strip().lower()
+            observed_events.append(event_name or "<missing>")
+            observed_key_sets.add(tuple(sorted(str(key) for key in event.keys())))
+            if event_name == "error":
+                raise _safe_stream_error(event, operation)
+            if event_name == "agent_thought":
+                continue
+            if event_name in {"message", "agent_message"}:
+                answer = event.get("answer")
+                if isinstance(answer, str):
+                    visible_answer = think_filter.feed(answer)
+                    if visible_answer:
+                        emitted_answer = True
+                        yield {**metadata, "answer": visible_answer, "final": False}
+                continue
+            if event_name in {"workflow_paused", "human_input_required"}:
+                tail = think_filter.feed("", final=True)
+                if tail:
+                    emitted_answer = True
+                    yield {**metadata, "answer": tail, "final": False}
+                emitted_final = True
+                yield {
+                    **metadata,
+                    "answer": "流程等待人工处理",
+                    "status": "paused",
+                    "final": True,
+                }
+                break
+            if event_name == "workflow_finished" and mode == "workflow":
+                answer, status = _workflow_stream_answer(event)
+                emitted_answer = bool(answer)
+                emitted_final = True
+                yield {
+                    **metadata,
+                    "answer": answer,
+                    "status": status,
+                    "final": True,
+                }
+                break
+            if event_name == "message_end":
+                tail = think_filter.feed("", final=True)
+                if tail:
+                    emitted_answer = True
+                    yield {**metadata, "answer": tail, "final": False}
+                emitted_final = True
+                yield {**metadata, "answer": "", "final": True}
+                break
+
+        if not emitted_final:
+            tail = think_filter.feed("", final=True)
+            if tail:
+                emitted_answer = True
+                yield {**metadata, "answer": tail, "final": False}
+            if emitted_answer:
+                yield {**metadata, "answer": "", "final": True}
+            else:
+                logger.warning(
+                    "Dify stream contained no result: mode=%s operation=%s events=%s key_sets=%s",
+                    mode,
+                    operation,
+                    observed_events,
+                    sorted(observed_key_sets),
+                )
+                raise DifyVisibleAppsError(
+                    f"Dify app {operation} stream did not contain a result",
+                    http_status=502,
+                    error_code=f"DIFY_APP_{operation.upper()}_BAD_RESPONSE",
+                    retryable=True,
+                )
+    except DifyVisibleAppsError:
+        raise
+    except Exception as exc:
+        raise DifyVisibleAppsError(
+            f"Dify app {operation} stream could not be read",
+            http_status=502,
+            error_code=f"DIFY_APP_{operation.upper()}_BAD_RESPONSE",
+            retryable=True,
+        ) from exc
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
+def open_app_chat_stream(
+    app_id: str,
+    query: str,
+    user: str,
+    conversation_id: str = "",
+    inputs: Mapping[str, Any] | None = None,
+    files: Any = None,
+    *,
+    trusted_inputs: Mapping[str, Any] | None = None,
+    ruoyi_token: str,
+    console_api_url: str = "",
+    trace_session_id: str = "",
+    session=None,
+) -> DifyAppMessageStream:
+    mode, operation, url, headers, body = _prepare_app_request(
+        app_id,
+        query,
+        user,
+        conversation_id,
+        inputs,
+        files,
+        trusted_inputs=trusted_inputs,
+        ruoyi_token=ruoyi_token,
+        console_api_url=console_api_url,
+        trace_session_id=trace_session_id,
+        session=session,
+    )
     client = session or requests
     timeout = float(os.getenv("DIFY_APP_CHAT_TIMEOUT", "120"))
-    request_headers = _service_headers(api_key, ruoyi_token)
-    forwarded_ruoyi_token = strip_bearer_prefix(request_headers.get("X-RuoYi-Authorization", ""))
-    if forwarded_ruoyi_token:
-        logger.info(
-            "Dify execution request: app_id=%s operation=%s endpoint=%s "
-            "has_x_ruoyi_authorization=true token_length=%d token_sha256_prefix=%s",
-            app_id,
-            operation,
-            endpoint,
-            len(forwarded_ruoyi_token),
-            hashlib.sha256(forwarded_ruoyi_token.encode("utf-8")).hexdigest()[:12],
-        )
-    else:
-        logger.warning(
-            "Dify execution request: app_id=%s operation=%s endpoint=%s "
-            "has_x_ruoyi_authorization=false",
-            app_id,
-            operation,
-            endpoint,
-        )
-    url = _service_endpoint_url(str(app.get("service_api_url") or ""), endpoint)
-    _log_dify_outbound_request(
-        "POST",
+    response = client.post(
         url,
-        headers=request_headers,
-        json_body=body,
+        headers=headers,
+        json=body,
+        timeout=timeout,
+        stream=True,
     )
-    result = _decode_service_response(
-        client.post(
-            url,
-            headers=request_headers,
-            json=body,
-            timeout=timeout,
-        ),
-        operation,
+    if response.status_code < 200 or response.status_code >= 300:
+        try:
+            _decode_service_response(response, operation)
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+    return DifyAppMessageStream(
+        mode=mode,
+        events=_iter_app_stream_events(response, mode=mode, operation=operation),
+        close=getattr(response, "close", lambda: None),
     )
-    if mode == "workflow":
-        answer = _workflow_answer(result)
-    else:
-        answer = result.get("answer")
-        if not isinstance(answer, str):
-            raise DifyVisibleAppsError(
-                f"Dify app {operation} response is invalid",
-                http_status=502,
-                error_code=f"DIFY_APP_{operation.upper()}_BAD_RESPONSE",
-                retryable=True,
-            )
 
-    return {
-        "answer": answer,
-        "conversation_id": str(result.get("conversation_id") or ""),
-        "mode": mode,
+
+def _append_stream_answer(current: str, value: str) -> str:
+    if current and value.startswith(current):
+        return value
+    return current + value
+
+
+def send_app_chat_message(
+    app_id: str,
+    query: str,
+    user: str,
+    conversation_id: str = "",
+    inputs: Mapping[str, Any] | None = None,
+    files: Any = None,
+    *,
+    trusted_inputs: Mapping[str, Any] | None = None,
+    ruoyi_token: str,
+    console_api_url: str = "",
+    trace_session_id: str = "",
+    session=None,
+) -> dict[str, Any]:
+    stream = open_app_chat_stream(
+        app_id,
+        query,
+        user,
+        conversation_id,
+        inputs,
+        files,
+        trusted_inputs=trusted_inputs,
+        ruoyi_token=ruoyi_token,
+        console_api_url=console_api_url,
+        trace_session_id=trace_session_id,
+        session=session,
+    )
+    result: dict[str, Any] = {
+        "answer": "",
+        "conversation_id": "",
+        "mode": stream.mode,
     }
+    for event in stream.events:
+        answer = event.get("answer")
+        if isinstance(answer, str) and answer:
+            result["answer"] = _append_stream_answer(result["answer"], answer)
+        for key in (
+            "conversation_id",
+            "task_id",
+            "message_id",
+            "workflow_run_id",
+            "request_id",
+            "status",
+        ):
+            if event.get(key):
+                result[key] = event[key]
+    if not result["answer"]:
+        raise DifyVisibleAppsError(
+            "Dify app response did not contain an answer",
+            http_status=502,
+            error_code="DIFY_APP_BAD_RESPONSE",
+            retryable=True,
+        )
+    return result
+
+
+def _dify_file_type(filename: str, content_type: str) -> str:
+    normalized_content_type = str(content_type or "").lower()
+    if normalized_content_type.startswith("image/"):
+        return "image"
+    if normalized_content_type.startswith("audio/"):
+        return "audio"
+    if normalized_content_type.startswith("video/"):
+        return "video"
+    extension = Path(str(filename or "")).suffix.lower()
+    if extension in {
+        ".txt", ".md", ".pdf", ".doc", ".docx", ".xls", ".xlsx",
+        ".ppt", ".pptx", ".csv", ".html", ".xml", ".json",
+    }:
+        return "document"
+    return "custom"
+
+
+def upload_app_file(
+    app_id: str,
+    user: str,
+    filename: str,
+    content: bytes,
+    content_type: str,
+    *,
+    ruoyi_token: str,
+    console_api_url: str = "",
+    trace_session_id: str = "",
+    session=None,
+) -> dict[str, Any]:
+    app, api_key = _resolve_service_app(
+        app_id, ruoyi_token, console_api_url, session=session
+    )
+    url = _service_endpoint_url(str(app.get("service_api_url") or ""), "files/upload")
+    headers = _service_headers(
+        api_key,
+        ruoyi_token,
+        trace_session_id=trace_session_id,
+    )
+    headers.pop("Content-Type", None)
+    _log_dify_outbound_request("POST", url, headers=headers)
+    client = session or requests
+    response = client.post(
+        url,
+        headers=headers,
+        data={"user": str(user or "ragflow-user")},
+        files={"file": (filename, content, content_type or "application/octet-stream")},
+        timeout=float(os.getenv("DIFY_APP_FILE_UPLOAD_TIMEOUT", "120")),
+    )
+    result = _decode_service_response(response, "file_upload")
+    file_id = str(result.get("id") or "").strip()
+    if not file_id:
+        raise DifyVisibleAppsError(
+            "Dify file upload response is invalid",
+            http_status=502,
+            error_code="DIFY_APP_FILE_UPLOAD_BAD_RESPONSE",
+            retryable=True,
+        )
+    return {
+        "id": file_id,
+        "name": str(result.get("name") or filename),
+        "size": result.get("size") if isinstance(result.get("size"), int) else len(content),
+        "mime_type": str(result.get("mime_type") or content_type or ""),
+        "dify_type": _dify_file_type(filename, content_type),
+    }
+
+
+def stop_app_task(
+    app_id: str,
+    task_id: str,
+    user: str,
+    *,
+    ruoyi_token: str,
+    console_api_url: str = "",
+    trace_session_id: str = "",
+    session=None,
+) -> dict[str, Any]:
+    app, api_key = _resolve_service_app(
+        app_id, ruoyi_token, console_api_url, session=session
+    )
+    mode = _normalize_app_mode(app.get("app_type"))
+    if mode == "completion":
+        endpoint = f"completion-messages/{task_id}/stop"
+    elif mode == "workflow":
+        endpoint = f"workflows/tasks/{task_id}/stop"
+    else:
+        endpoint = f"chat-messages/{task_id}/stop"
+    url = _service_endpoint_url(str(app.get("service_api_url") or ""), endpoint)
+    headers = _service_headers(
+        api_key,
+        ruoyi_token,
+        trace_session_id=trace_session_id,
+    )
+    body = {"user": str(user or "ragflow-user")}
+    _log_dify_outbound_request("POST", url, headers=headers, json_body=body)
+    response = (session or requests).post(
+        url,
+        headers=headers,
+        json=body,
+        timeout=float(os.getenv("DIFY_APP_STOP_TIMEOUT", "15")),
+    )
+    return dict(_decode_service_response(response, "stop"))
