@@ -1351,7 +1351,7 @@ RAGFlow 原逻辑容易把“无知识库聊天”也带入 RAG Prompt，导致�
 | `VITE_SHOW_UNIFIED_AUTH_TEST_LOGIN` | 测试登录按钮只在明确开启时显示。 |
 | Chrome 86 polyfill | 兼容现场旧浏览器，避免白屏和样式异常。 |
 | 图片 fetch + blob URL | 跨网和鉴权环境下仍能显示聊天引用图片。 |
-| 普通用户知识库管理 | 所有已登录用户都能创建并维护自己的知识库；被分享对象是否可写由 ACL `editor/viewer` 决定。 |
+| 普通用户知识库管理 | 后端创建接口当前允许登录用户调用，前端创建入口需要 `ragflow:knowledge:create`；被分享对象是否可写由 ACL `editor/viewer` 决定。 |
 | 只读知识库判断 | 被分享知识库只读，不能靠隐藏按钮代替后端权限。 |
 
 需要记住的前端权限判断：
@@ -1558,7 +1558,7 @@ RAGFlow 原生检索结果更偏内部实现，例如使用 `chunk_id`、`kb_id`
 知识库权限：owner / editor / viewer
 ```
 
-- 全局 `common` 也可以创建自己的知识库，创建后就是 owner。
+- 全局 `common` 在后端接口层可以创建自己的知识库，创建后就是 owner；当前前端还要求 `ragflow:knowledge:create` 才展示创建入口。
 - 全局角色不直接决定某一个知识库能否修改。
 - 某个知识库是否可写，最终看 owner 或该知识库 ACL `editor`。
 - RuoYi admin 额外承担平台管理和 ACL 管理职责。
@@ -1671,3 +1671,244 @@ ragflow:knowledge-search:v1:{userKey}
 6. 这次 ES 查询和响应修复不改变历史向量，因此旧数据迁移脚本不需要为此修改。
 
 一句话总结：当前系统已经形成“RuoYi 身份来源、RAGFlow 权限与检索执行、Dify 业务编排、前端负责范围选择和体验控制”的完整边界；后续优化命中率时，应继续在文档解析、切片、召回、rerank 和评测上推进，但不能绕开模型空间一致性和文档级权限这两条底线。
+
+## 2026-07-21 补充：Dify Agent 统一聊天、存储配额和解析一致性
+
+### 一、当前企业 AI 的调用边界
+
+本阶段以后，系统职责可以进一步明确为：
+
+```text
+RuoYi
+  -> 登录身份、角色、部门、权限码
+  -> 决定用户可见的 Dify App
+
+RAGFlow
+  -> 知识库、文档、检索和 Chat/Session
+  -> 保存 RuoYi 用户快照并执行 ACL
+  -> 代理调用 Dify，保护 App API Key
+  -> 管理上传配额和解析产物一致性
+
+Dify
+  -> Agent、Chat App、Completion、Workflow 编排
+  -> 通过 Service API 返回流式结果
+
+独立前端 kx-yjqw
+  -> 展示统一聊天页面
+  -> 选择知识库、模型、RAGFlow Agent 或 Dify Agent
+  -> 管理动态输入、附件和流式交互
+```
+
+这里有两种不同的 RAGFlow-Dify 集成方向：
+
+1. **Dify 调 RAGFlow 检索**：Dify 使用短期 `rfx_` token 调 `/datasets/search`。
+2. **RAGFlow 调 Dify Agent**：浏览器调 RAGFlow `/dify/...`，RAGFlow 服务端再使用 App Key 调 Dify Service API。
+
+两条链路方向相反，使用的接口、token 和权限判断也不同，排查问题时必须先确认是哪一条。
+
+### 二、知识库创建入口和实际权限不是一回事
+
+当前前端使用 RuoYi 权限码：
+
+```text
+ragflow:knowledge:create
+```
+
+有权限码时显示创建按钮；没有权限码时仍可进入知识库管理，查看和使用别人分享的知识库。
+
+但当前后端 `POST /api/v1/datasets` 仍然只校验登录态。因此要区分：
+
+- **产品入口控制**：前端权限码决定按钮是否出现。
+- **知识库写权限**：创建后由 owner、ACL `editor/viewer` 决定。
+- **安全边界**：最终必须由后端校验；当前创建接口还没有补 `ragflow:knowledge:create` 强制校验。
+
+旧结论“所有已登录用户都可以创建知识库”在后端接口层目前仍成立，但前端从 2026-07-17 起只给有权限码的用户展示创建入口。
+
+### 三、为什么要按知识库 owner 计算存储配额
+
+共享知识库可能由 ACL editor 上传资料。如果按操作人计费，会出现 owner 建库、其他人代上传，从而绕开 owner 配额的问题。
+
+当前逻辑：
+
+```text
+本次上传
+  -> 找到 kb.tenant_id（知识库 owner）
+  -> 汇总该 owner 所有自建库文档 size
+  -> 读取 RuoYi 参数 ragflow.common.kb.storage.limit.bytes
+  -> Redis 锁内检查并写入
+```
+
+核心配置：
+
+| 配置 | 含义 |
+| --- | --- |
+| `KNOWLEDGE_STORAGE_QUOTA_ENABLED` | 是否启用普通用户空间限制。 |
+| `ragflow.common.kb.storage.limit.bytes` | RuoYi 中配置的字节上限。 |
+| `admin/editor` | 当前不受该限制的角色。 |
+
+前端有空间状态类型和进度组件，但当前知识库列表未展示该组件。无论前端是否展示，上传都必须以后端检查结果为准。
+
+### 四、为什么大 Excel 不应该直接做普通 RAG 文档
+
+Excel 行数很大时，文档解析和向量化会产生大量 Chunk，成本高、更新时间长，也不擅长精确聚合、筛选和计算。
+
+当前上传保护：
+
+- `.xls/.xlsx` 默认最多 `10000` 个非空行，统计所有工作表。
+- `RAGFLOW_EXCEL_RAG_MAX_ROWS=0` 可关闭限制。
+- 超限在文档、任务和对象存储写入之前拒绝。
+
+工程建议：
+
+- 说明书、制度附件、小型静态表格适合进入 RAG。
+- 大量持续更新的结构化数据应进入 MySQL、PostgreSQL 等数据库，由 Dify/RAGFlow Agent 调 API 或 SQL 工具查询。
+- RAG 用来解释语义和组织回答，数据库负责精确过滤、排序、聚合和事务。
+
+### 五、解析任务失败后为什么必须清理三类数据
+
+解析过程并不是一次数据库事务，它会跨多个存储：
+
+```text
+MySQL Task/Document 状态
+Elasticsearch/Infinity 中的 Chunk
+MinIO 中的文档和切片图片
+```
+
+只把 Task 标成失败是不够的。当前通过 `TaskArtifactCleanupService` 统一清理：
+
+1. 向量库/全文索引中的 Chunk。
+2. MinIO 中的解析图片。
+3. 文档和知识库累计的 token、Chunk、耗时计数。
+4. Task 中可被错误复用的 `chunk_ids/image_ids`。
+
+Task 使用以下字段实现补偿：
+
+| 字段 | 含义 |
+| --- | --- |
+| `image_ids` | 本任务已经写入对象存储的图片。 |
+| `artifact_cleanup_pending` | 是否仍有解析产物等待清理。 |
+| `artifact_cleanup_at` | 最近完成清理的时间。 |
+
+即时清理负责正常异常路径，周期清理负责进程崩溃、网络错误等遗漏路径。这是典型的“最终一致性 + 补偿任务”，不能只依赖 `finally`。
+
+### 六、RAGFlow 调 Dify Agent 的安全链路
+
+```text
+浏览器
+  Authorization: RAGFlow token
+  X-RuoYi-Authorization: RuoYi token
+       |
+       v
+RAGFlow /api/v1/dify/...
+  -> 校验两个 token 属于同一用户
+  -> 按 RuoYi 身份查询 Dify 可见 App
+  -> 服务端选择 App API Key
+  -> 校验 Dify service_api_url 主机白名单
+  -> 注入可信部门/身份证输入
+       |
+       v
+Dify Service API
+```
+
+为什么一定经过 RAGFlow：
+
+1. 浏览器不能获得 Dify App API Key。
+2. App 是否可见必须由当前 RuoYi 身份实时决定。
+3. 部门、身份证等身份字段不能信任浏览器提交值。
+4. RAGFlow 需要把 Dify 结果写回自己的 Session，保证历史会话统一。
+5. 可以统一 Request ID、上游错误码、重试语义和审计日志。
+
+### 七、Dify App 的统一接口模型
+
+RAGFlow 对前端提供五个接口：
+
+```text
+GET  /api/v1/dify/apps
+GET  /api/v1/dify/apps/{app_id}/parameters
+POST /api/v1/dify/apps/{app_id}/chat-messages
+POST /api/v1/dify/apps/{app_id}/files/upload
+POST /api/v1/dify/apps/{app_id}/tasks/{task_id}/stop
+```
+
+模式映射：
+
+| Dify 模式 | 实际执行接口 |
+| --- | --- |
+| Chat/Agent | `chat-messages` |
+| Completion | `completion-messages` |
+| Workflow | `workflows/run` |
+
+动态输入来自 Dify `parameters`。普通字段由用户填写，以下身份字段由 RAGFlow 后端注入：
+
+- `dept_id/department_id`
+- `id_card/idcard`
+
+Dify 文件先上传得到 `upload_file_id`，再随本轮消息发送。停止生成使用 SSE 中返回的 `task_id`。
+
+### 八、Dify 会话如何兼容原 RAGFlow 历史记录
+
+Dify 没有单独建一套本地历史表，而是继续写入原 `conversation.message`：
+
+```json
+{
+  "role": "assistant",
+  "content": "Agent 回答",
+  "dify_app_id": "app-id",
+  "dify_conversation_id": "dify-conversation-id",
+  "dify_mode": "agent"
+}
+```
+
+兼容原则：
+
+- 新字段全部是可选字段。
+- 旧消息没有 `dify_*` 字段，仍按普通 RAGFlow 消息展示。
+- 打开历史 Session 时，仅在最后消息带 `dify_app_id` 且 App 仍可见时恢复 Dify 选择。
+- `dify_conversation_id` 按 `Dify App ID + RAGFlow Session ID` 隔离，避免不同 Session 串上下文。
+- 只有完整成功的回答才写入数据库，错误提示不冒充成功历史。
+
+前端历史列表改为读取全部 Chat，再读取各 Chat 下的 Session，并补齐 `chat_id`、按 Session ID 去重。因此新建会话、切换 Chat、重新登录后都能保留原有历史。
+
+### 九、Dify 流式响应的处理原则
+
+RAGFlow 把 Dify SSE 转换为原聊天页面已经支持的事件格式：
+
+- `message/agent_message`：追加可见回答。
+- `message_end`：结束 Chat/Agent/Completion。
+- `workflow_finished`：提取 Workflow outputs。
+- `workflow_paused/human_input_required`：显示等待人工处理。
+- `agent_thought`：忽略。
+- `<think>...</think>`：过滤，不向最终用户显示模型内部推理。
+
+同时传递 `task_id`、`conversation_id`、`workflow_run_id`、`request_id` 和 `status`。错误体可以附带 `upstream_status/upstream_code/trace_session_id`，方便同时排查浏览器、RAGFlow 和 Dify。
+
+### 十、部署配置要分清 Web 地址和 Console API 地址
+
+| 配置 | 使用方 | 用途 |
+| --- | --- | --- |
+| `VITE_DIFY_URL` / `conf.json.difyUrl` | 浏览器 | 打开 Dify Web 页面。 |
+| `conf/runtime-config.json.difyConsoleApiUrl` | RAGFlow 后端 | 查询可见 App、取得 Service API 信息。 |
+| `conf/runtime-config.json.difyServiceApiAllowedOrigins` | RAGFlow 后端 | 运行时允许的 Dify Service API origin，可使用字符串数组或逗号分隔字符串。 |
+| `DIFY_SERVICE_API_ALLOWED_ORIGINS` | RAGFlow 后端 | 通过环境变量额外允许的 Dify Service API origin。 |
+
+生产环境不能只修改前端 `VITE_DIFY_CONSOLE_API_URL` 就认为后端已切换。Agent 代理的实际目标以 RAGFlow 后端 `conf/runtime-config.json` 为准。若 Dify Console API 与应用目录返回的 `service_api_url` 不同源，必须把后者的 origin（协议、主机和端口）加入 `difyServiceApiAllowedOrigins`。
+
+### 十一、测试资产停止跟踪的影响
+
+2026-07-17 前后端仓库都把常见测试路径加入 `.gitignore`，并从当前分支删除了大量已跟踪测试。它不改变运行功能，但会直接影响工程质量：
+
+- 后续修改容易失去自动回归保护。
+- 新增测试可能只存在开发者本机，不会随分支交付。
+- 无法只看当前仓库判断历史测试覆盖。
+
+需要明确选择一种长期策略：恢复测试文件跟踪，或者把测试放到独立且受版本控制的测试仓库/CI 工程中。对于认证、ACL、Dify 代理、配额和解析清理这类高风险链路，不能长期只依赖手工验证。
+
+### 十二、当前需要继续补强的点
+
+1. 把 `ragflow:knowledge:create` 校验补到后端创建接口，形成真正的前后端一致权限。
+2. 决定是否重新在知识库列表展示空间用量；即使不展示，也应在上传超限时保留明确提示。
+3. 为 Dify 代理补充稳定自动化测试，覆盖可见 App、API Key 不泄露、SSRF 白名单、SSE、文件和会话落库。
+4. 为失败解析清理做真实 ES/MinIO 集成测试，特别关注分页任务迟到写入和进程强制退出。
+5. 评估“全部 Chat 并发查询 Session”的数量上限；Chat 很多时可以改为后端统一历史接口，避免前端产生大量请求。
+
+一句话总结：这一阶段把 Dify Agent 从外部页面真正接入了 RAGFlow 会话体系，同时给普通用户自建知识库补上空间治理，并为解析失败建立跨数据库、索引和对象存储的补偿清理机制；系统开始从“功能可用”进入“权限、数据和运行一致性可控”的阶段。

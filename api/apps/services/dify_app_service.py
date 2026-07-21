@@ -47,10 +47,10 @@ def _runtime_config_path() -> Path:
     return Path(get_project_base_directory()) / "conf" / "runtime-config.json"
 
 
-def _runtime_console_api_url() -> str:
+def _runtime_dify_config() -> Mapping[str, Any]:
     config_path = _runtime_config_path()
     if not config_path.exists():
-        return ""
+        return {}
 
     try:
         with config_path.open(encoding="utf-8") as file:
@@ -70,7 +70,27 @@ def _runtime_console_api_url() -> str:
             error_code="DIFY_RUNTIME_CONFIG_INVALID",
             retryable=False,
         )
-    return str(config.get("difyConsoleApiUrl") or "").strip()
+    return config
+
+
+def _runtime_console_api_url() -> str:
+    return str(_runtime_dify_config().get("difyConsoleApiUrl") or "").strip()
+
+
+def _runtime_service_api_allowed_origins() -> list[str]:
+    value = _runtime_dify_config().get("difyServiceApiAllowedOrigins")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return [item.strip() for item in value if item.strip()]
+    raise DifyVisibleAppsError(
+        "difyServiceApiAllowedOrigins must be a string or string array",
+        http_status=503,
+        error_code="DIFY_RUNTIME_CONFIG_INVALID",
+        retryable=False,
+    )
 
 
 def _configured_console_api_url() -> str:
@@ -272,23 +292,38 @@ def _service_endpoint_url(service_api_url: str, endpoint: str) -> str:
     return f"{base_url}/{endpoint.lstrip('/')}"
 
 
-def _trusted_dify_hosts(console_api_url: str = "") -> set[str]:
+def _http_origin(url: str) -> str:
+    parsed = urlparse(str(url or "").strip())
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        return ""
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return ""
+    hostname = parsed.hostname.lower()
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    return f"{parsed.scheme}://{hostname}:{port}"
+
+
+def _trusted_dify_origins(console_api_url: str = "") -> set[str]:
     configured_urls = [
         console_api_url.strip(),
         _configured_console_api_url(),
         os.getenv("DIFY_VISIBLE_APPS_URL", "").strip(),
     ]
+    configured_urls.extend(_runtime_service_api_allowed_origins())
     configured_urls.extend(
         value.strip()
         for value in os.getenv("DIFY_SERVICE_API_ALLOWED_ORIGINS", "").split(",")
         if value.strip()
     )
-    configured_hosts = {
-        (urlparse(value).hostname or "").lower()
-        for value in configured_urls
-        if value
-    }
-    return {host for host in configured_hosts if host}
+    return {origin for value in configured_urls if (origin := _http_origin(value))}
 
 
 def _validate_service_api_url(service_api_url: str, console_api_url: str = "") -> None:
@@ -300,8 +335,21 @@ def _validate_service_api_url(service_api_url: str, console_api_url: str = "") -
             error_code="DIFY_APP_SERVICE_URL_INVALID",
             retryable=False,
         )
-    trusted_hosts = _trusted_dify_hosts(console_api_url)
-    if trusted_hosts and parsed.hostname.lower() not in trusted_hosts:
+    service_origin = _http_origin(service_api_url)
+    if not service_origin:
+        raise DifyVisibleAppsError(
+            "Dify app service API URL is invalid",
+            http_status=502,
+            error_code="DIFY_APP_SERVICE_URL_INVALID",
+            retryable=False,
+        )
+    trusted_origins = _trusted_dify_origins(console_api_url)
+    if service_origin not in trusted_origins:
+        logger.warning(
+            "Rejected Dify service API origin: origin=%s allowed_origins=%s",
+            service_origin,
+            sorted(trusted_origins),
+        )
         raise DifyVisibleAppsError(
             "Dify app service API URL is not in the server allowlist",
             http_status=502,

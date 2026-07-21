@@ -1,3 +1,6 @@
 {
-  "difyConsoleApiUrl": "http://192.168.0.104:5001"
+  "difyConsoleApiUrl": "http://192.168.0.104:5001",
+  "difyServiceApiAllowedOrigins": [
+    "http://192.168.0.104:5001"
+  ]
 }
