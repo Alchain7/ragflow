@@ -130,6 +130,50 @@ def _visible_apps_url(console_api_url: str = "") -> str:
     return f"{base_url}/console/api/ragflow/apps"
 
 
+def is_dify_plaintext_debug_enabled() -> bool:
+    runtime_value = _runtime_dify_config().get("difyPlaintextDebug")
+    if isinstance(runtime_value, bool):
+        return runtime_value
+    if isinstance(runtime_value, str) and runtime_value.strip():
+        return runtime_value.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    return False
+
+
+def _debug_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        return str(value)
+
+
+def log_dify_plaintext_debug_request(
+    direction: str,
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, Any] | None = None,
+    params: Mapping[str, Any] | None = None,
+    json_body: Any = None,
+) -> None:
+    if not is_dify_plaintext_debug_enabled():
+        return
+    logger.warning(
+        "Dify plaintext debug %s request: method=%s url=%s headers=%s "
+        "params=%s json_body=%s",
+        direction,
+        method.upper(),
+        url,
+        _debug_json(dict(headers or {})),
+        _debug_json(dict(params or {})),
+        _debug_json(json_body),
+    )
+
+
 def _log_dify_outbound_request(
     method: str,
     url: str,
@@ -138,6 +182,14 @@ def _log_dify_outbound_request(
     params: Mapping[str, Any] | None = None,
     json_body: Any = None,
 ) -> None:
+    log_dify_plaintext_debug_request(
+        "outbound",
+        method,
+        url,
+        headers=headers,
+        params=params,
+        json_body=json_body,
+    )
     parsed = urlparse(url)
     header_names = sorted(
         name
@@ -368,6 +420,14 @@ def _service_api_key(app: Mapping[str, Any]) -> str:
     )
 
 
+def _public_service_error_status(upstream_status: int) -> int:
+    if upstream_status == 401:
+        return 502
+    if upstream_status in {400, 403, 404, 409, 429, 502, 503, 504}:
+        return upstream_status
+    return 502
+
+
 def _upstream_error_payload(response) -> dict[str, Any]:
     try:
         payload = response.json()
@@ -479,11 +539,7 @@ def _decode_service_response(response, operation: str) -> Mapping[str, Any]:
             if upstream_error_code
             else ""
         )
-        public_status = (
-            response.status_code
-            if response.status_code in {400, 401, 403, 404, 409, 429, 502, 503, 504}
-            else 502
-        )
+        public_status = _public_service_error_status(response.status_code)
         raise DifyVisibleAppsError(
             f"Dify app {operation} request failed with HTTP {response.status_code}{upstream_error_suffix}",
             http_status=public_status,
@@ -599,11 +655,7 @@ def _safe_stream_error(event: Mapping[str, Any], operation: str) -> DifyVisibleA
         upstream_status = int(upstream_status)
     except (TypeError, ValueError):
         upstream_status = 502
-    public_status = (
-        upstream_status
-        if upstream_status in {400, 401, 403, 404, 409, 429, 502, 503, 504}
-        else 502
-    )
+    public_status = _public_service_error_status(upstream_status)
     upstream_code = str(event.get("code") or "")[:80]
     suffix = f" (Dify error: {upstream_code})" if upstream_code else ""
     return DifyVisibleAppsError(

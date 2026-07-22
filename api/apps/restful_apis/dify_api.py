@@ -26,6 +26,7 @@ from api.apps.services.dify_app_service import (
     DifyVisibleAppsError,
     get_app_parameters,
     list_visible_apps,
+    log_dify_plaintext_debug_request,
     open_app_chat_stream,
     stop_app_task,
     upload_app_file,
@@ -60,6 +61,16 @@ async def _current_ruoyi_token() -> str:
     x_ruoyi_authorization = request.headers.get(
         "X-RuoYi-Authorization", ""
     ) or request.headers.get("X-Ruoyi-Authorization", "")
+    inbound_headers = {
+        "Authorization": request.headers.get("Authorization", ""),
+        "X-RuoYi-Authorization": x_ruoyi_authorization,
+    }
+    log_dify_plaintext_debug_request(
+        "inbound",
+        request.method,
+        str(request.url),
+        headers={key: value for key, value in inbound_headers.items() if value},
+    )
     context_token = str(getattr(g, "ruoyi_token", "") or "")
     supplied_token = strip_bearer_prefix(x_ruoyi_authorization)
     authenticated_token = strip_bearer_prefix(context_token)

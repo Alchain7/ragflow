@@ -1888,6 +1888,7 @@ RAGFlow 把 Dify SSE 转换为原聊天页面已经支持的事件格式：
 | --- | --- | --- |
 | `VITE_DIFY_URL` / `conf.json.difyUrl` | 浏览器 | 打开 Dify Web 页面。 |
 | `conf/runtime-config.json.difyConsoleApiUrl` | RAGFlow 后端 | 查询可见 App、取得 Service API 信息。 |
+| `conf/runtime-config.json.difyPlaintextDebug` | RAGFlow 后端 | 临时打开 Dify 对接明文调试日志，默认 `false`，仅由运行时配置控制，改文件后下一次请求生效。 |
 | `conf/runtime-config.json.difyServiceApiAllowedOrigins` | RAGFlow 后端 | 运行时允许的 Dify Service API origin，可使用字符串数组或逗号分隔字符串。 |
 | `DIFY_SERVICE_API_ALLOWED_ORIGINS` | RAGFlow 后端 | 通过环境变量额外允许的 Dify Service API origin。 |
 

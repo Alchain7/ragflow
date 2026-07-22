@@ -90,6 +90,7 @@ ragflow:
   # reloads; Docker Compose uses conf/runtime-config.json directly.
   runtime_config:
     difyConsoleApiUrl: "http://192.168.0.104:5001"
+    difyPlaintextDebug: false
     difyServiceApiAllowedOrigins:
       - "http://192.168.0.104:5001"
 
