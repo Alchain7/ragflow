@@ -213,17 +213,23 @@ def _log_dify_outbound_request(
 
 def _decode_response(response) -> Mapping[str, Any]:
     if response.status_code < 200 or response.status_code >= 300:
+        upstream_error = _upstream_error_payload(response)
+        public_status = _public_service_error_status(response.status_code)
         error_code = {
-            401: "RUOYI_TOKEN_INVALID",
+            401: "DIFY_VISIBLE_APPS_HTTP_ERROR",
             403: "RUOYI_USER_FORBIDDEN",
             502: "DIFY_RUOYI_BAD_GATEWAY",
             503: "DIFY_RUOYI_UNAVAILABLE",
         }.get(response.status_code, "DIFY_VISIBLE_APPS_HTTP_ERROR")
         raise DifyVisibleAppsError(
             f"Dify visible apps request failed with HTTP {response.status_code}",
-            http_status=response.status_code,
+            http_status=public_status,
             error_code=error_code,
-            retryable=response.status_code in {502, 503},
+            retryable=bool(upstream_error.get("retryable"))
+            or response.status_code in {429, 502, 503, 504},
+            upstream_status=response.status_code,
+            upstream_code=upstream_error.get("code"),
+            request_id=str(upstream_error.get("request_id") or "") or None,
         )
 
     try:
@@ -320,13 +326,27 @@ def list_visible_apps(
     *,
     session=None,
 ) -> list[dict[str, Any]]:
-    apps = [
-        _sanitize_app(item)
-        for item in _visible_apps_data(
+    try:
+        visible_apps = _visible_apps_data(
             ruoyi_token,
             console_api_url,
             session=session,
         )
+    except DifyVisibleAppsError as exc:
+        if exc.upstream_status not in {401, 403}:
+            raise
+        logger.warning(
+            "Dify visible apps unavailable for authenticated user: "
+            "upstream_status=%s upstream_code=%s request_id=%s",
+            exc.upstream_status,
+            exc.upstream_code or "",
+            exc.request_id or "",
+        )
+        return []
+
+    apps = [
+        _sanitize_app(item)
+        for item in visible_apps
     ]
     return [item for item in apps if item and item["id"] and item["name"]]
 
