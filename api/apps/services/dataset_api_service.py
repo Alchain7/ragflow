@@ -34,7 +34,12 @@ from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.connector_service import Connector2KbService
 from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, TaskService
 from api.db.services.user_service import TenantService, UserService, UserTenantService
-from api.apps.services.ruoyi_directory_service import list_knowledgebase_categories, search_share_options
+from api.apps.services.ruoyi_directory_service import (
+    list_department_ids,
+    list_department_tree as load_department_tree,
+    list_knowledgebase_categories,
+    search_share_options,
+)
 from common.constants import FileSource, StatusEnum
 from api.utils.api_utils import deep_merge, get_parser_config, remap_dictionary_keys, verify_embedding_availability
 
@@ -69,6 +74,12 @@ def _list_arg(value):
     return [str(value).strip()] if str(value).strip() else []
 
 
+def _bool_arg(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
     is_owner = data.get("tenant_id") == tenant_id
     owner_id = data.get("tenant_id") or ""
@@ -79,17 +90,32 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
             owner_name = owners[0].nickname or ""
             data["nickname"] = owner_name
 
-    access_level = "owner" if is_owner else KnowledgebaseAclService.get_effective_access_level(data.get("id") or "", tenant_id)
+    dataset_id = data.get("id") or ""
+    access_level = "owner" if is_owner else KnowledgebaseAclService.get_effective_access_level(dataset_id, tenant_id)
+    is_admin_readonly = (
+        not is_owner
+        and UserService.is_platform_admin(tenant_id)
+        and not KnowledgebaseService.accessible(
+            dataset_id,
+            tenant_id,
+            include_admin_read_all=False,
+        )
+    )
     can_edit = is_owner or access_level == "editor"
     data["is_owner"] = is_owner
     data["access_level"] = access_level or "viewer"
     data["can_edit"] = can_edit
     data["readonly"] = not can_edit
+    data["is_admin_readonly"] = is_admin_readonly
     data["creator"] = {"id": owner_id, "name": owner_name}
     data["creator_name"] = owner_name
     if is_owner:
         data["source_type"] = "self"
         data["source_label"] = "自建"
+        data["shared_by"] = {"id": "", "name": ""}
+    elif is_admin_readonly:
+        data["source_type"] = "admin_readonly"
+        data["source_label"] = "管理员只读"
         data["shared_by"] = {"id": "", "name": ""}
     else:
         shared_by_name = owner_name or "他人"
@@ -539,6 +565,11 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
     keywords = ext_fields.get("keywords", "")
     category = ext_fields.get("category") or args.get("category")
     department_id = ext_fields.get("department_id") or args.get("department_id")
+    include_subdepartments = _bool_arg(
+        ext_fields.get("include_subdepartments")
+        if "include_subdepartments" in ext_fields
+        else args.get("include_subdepartments")
+    )
     acl_target_type = ext_fields.get("acl_target_type") or args.get("acl_target_type")
     acl_target_id = ext_fields.get("acl_target_id") or args.get("acl_target_id")
     source_scope = (ext_fields.get("source_scope") or args.get("source_scope") or "").strip().lower() or None
@@ -570,6 +601,16 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
     if source_scope == "self":
         owner_ids = [tenant_id]
 
+    department_ids = (
+        list_department_ids(
+            department_id,
+            include_children=include_subdepartments,
+            token=ruoyi_token,
+        )
+        if department_id
+        else []
+    )
+
     if owner_ids:
         tenant_ids = owner_ids
     else:
@@ -589,6 +630,7 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
             parser_id,
             category,
             department_id=department_id,
+            department_ids=department_ids or None,
             acl_target_type=acl_target_type,
             acl_target_id=acl_target_id,
             owner_ids=owner_ids or None,
@@ -619,6 +661,30 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
 
 def get_dataset_categories(ruoyi_token: str | None = None):
     return True, list_knowledgebase_categories(ruoyi_token)
+
+
+def get_department_tree(ruoyi_token: str | None = None):
+    try:
+        tree = load_department_tree(ruoyi_token)
+    except Exception as exc:
+        logging.warning("Failed to load RuoYi department tree: %s", exc)
+        tree = []
+    if tree:
+        return True, {"items": tree, "source": "redis_or_ruoyi"}
+
+    local = _search_local_share_options("dept", "", 1, 1000)
+    items = [
+        {
+            "id": item.get("id") or "",
+            "label": item.get("label") or item.get("id") or "",
+            "parent_id": "",
+            "children": [],
+            "raw": item.get("raw") or {},
+        }
+        for item in local.get("items", [])
+        if item.get("id")
+    ]
+    return True, {"items": items, "source": "local"}
 
 
 def _clean_share_option_text(value) -> str:
@@ -734,21 +800,8 @@ def _search_local_share_options(target_type: str, keyword: str = "", page: int =
     return _paginate_share_options(items, page, page_size)
 
 
-def _user_has_ruoyi_admin_role(tenant_id: str) -> bool:
-    try:
-        ok, user = UserService.get_by_id(tenant_id)
-    except Exception:
-        logging.exception("Failed to load user for ACL management: user_id=%s", tenant_id)
-        return False
-    if not ok or not user:
-        return False
-    if bool(getattr(user, "is_superuser", False)):
-        return True
-    return "admin" in {role.lower() for role in _clean_share_option_list(getattr(user, "ruoyi_roles", []))}
-
-
 def _can_manage_dataset_acl(dataset_id: str, tenant_id: str) -> bool:
-    return KnowledgebaseService.is_owner(dataset_id, tenant_id) or _user_has_ruoyi_admin_role(tenant_id)
+    return KnowledgebaseService.is_owner(dataset_id, tenant_id)
 
 
 def get_share_options(ruoyi_token: str, target_type: str, keyword: str = "", page: int = 1, page_size: int = 20):

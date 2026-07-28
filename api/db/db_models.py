@@ -18,6 +18,7 @@ import inspect
 import logging
 import operator
 import os
+import re
 import sys
 import time
 import typing
@@ -263,6 +264,67 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
         self.retry_delay = kwargs.pop("retry_delay", 1)
         super().__init__(*args, **kwargs)
 
+    @staticmethod
+    def _safe_error_args(error):
+        """Return diagnostic error arguments without exposing connection secrets."""
+        values = []
+        for value in getattr(error, "args", ()):
+            text = str(value)
+            text = re.sub(
+                r"(?i)(password|passwd|pwd)\s*([=:])\s*[^,\s]+",
+                r"\1\2***",
+                text,
+            )
+            values.append(text[:512])
+        return tuple(values)
+
+    def _connection_diagnostics(self):
+        """Collect pool state useful for connection failures without logging passwords."""
+        connect_params = getattr(self, "connect_params", {}) or {}
+        try:
+            is_closed = self.is_closed()
+        except Exception:
+            is_closed = "unknown"
+
+        try:
+            idle_connections = len(getattr(self, "_connections", ()) or ())
+        except Exception:
+            idle_connections = "unknown"
+
+        try:
+            in_use_connections = len(getattr(self, "_in_use", {}) or {})
+        except Exception:
+            in_use_connections = "unknown"
+
+        return {
+            "host": connect_params.get("host", "unknown"),
+            "port": connect_params.get("port", "unknown"),
+            "database": getattr(self, "database", "unknown"),
+            "pool_idle": idle_connections,
+            "pool_in_use": in_use_connections,
+            "pool_max": getattr(self, "_max_connections", "unknown"),
+            "is_closed": is_closed,
+        }
+
+    def _log_connection_issue(self, message, error, attempt=None):
+        details = self._connection_diagnostics()
+        logging.warning(
+            "%s error_type=%s error_args=%r attempt=%s/%s host=%s port=%s "
+            "database=%s pool_idle=%s pool_in_use=%s pool_max=%s is_closed=%s",
+            message,
+            type(error).__name__,
+            self._safe_error_args(error),
+            attempt if attempt is not None else "-",
+            self.max_retries,
+            details["host"],
+            details["port"],
+            details["database"],
+            details["pool_idle"],
+            details["pool_in_use"],
+            details["pool_max"],
+            details["is_closed"],
+        )
+
     def execute_sql(self, sql, params=None, commit=True):
         for attempt in range(self.max_retries + 1):
             try:
@@ -277,13 +339,11 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
                 )
 
                 if should_retry and attempt < self.max_retries:
-                    logging.warning(
-                        f"Database connection issue (attempt {attempt+1}/{self.max_retries}): {e}"
-                    )
+                    self._log_connection_issue("Database connection issue", e, attempt + 1)
                     self._handle_connection_loss()
                     time.sleep(self.retry_delay * (2 ** attempt))
                 else:
-                    logging.error(f"DB execution failure: {e}")
+                    self._log_connection_issue("Database execution failure", e, attempt + 1)
                     raise
         return None
 
@@ -297,12 +357,12 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
         try:
             self.connect()
         except Exception as e:
-            logging.error(f"Failed to reconnect: {e}")
+            self._log_connection_issue("Database reconnect failed", e)
             time.sleep(0.1)
             try:
                 self.connect()
             except Exception as e2:
-                logging.error(f"Failed to reconnect on second attempt: {e2}")
+                self._log_connection_issue("Database reconnect failed on second attempt", e2)
                 raise
 
     def begin(self):
@@ -320,12 +380,11 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
                 )
 
                 if should_retry and attempt < self.max_retries:
-                    logging.warning(
-                        f"Lost connection during transaction (attempt {attempt+1}/{self.max_retries})"
-                    )
+                    self._log_connection_issue("Database transaction connection issue", e, attempt + 1)
                     self._handle_connection_loss()
                     time.sleep(self.retry_delay * (2 ** attempt))
                 else:
+                    self._log_connection_issue("Database transaction failure", e, attempt + 1)
                     raise
         return None
 
@@ -658,10 +717,14 @@ DB.lock = DatabaseLock[settings.DATABASE_TYPE.upper()].value
 
 def close_connection():
     try:
-        if DB:
-            DB.close_stale(age=30)
+        # Request teardown must never close connections checked out by other
+        # threads. PooledDatabase.close_stale() scans the process-wide pool and
+        # can terminate a connection that is still serving a long-running
+        # request, causing InterfaceError retries and pool-lock contention.
+        if DB and not DB.is_closed():
+            DB.close()
     except Exception as e:
-        logging.exception(e)
+        logging.exception("Failed to return the request database connection: %s", e)
 
 
 class DataBaseModel(BaseModel):

@@ -1082,6 +1082,7 @@ class ListDatasetReq(BaseListReq):
     include_parsing_status: Annotated[bool, Field(default=False)]
     category: Annotated[str | None, Field(default=None, max_length=64)]
     department_id: Annotated[str | None, Field(default=None, max_length=64)]
+    include_subdepartments: Annotated[bool, Field(default=False)]
     acl_target_type: Annotated[Literal["user", "role", "dept"] | None, Field(default=None)]
     acl_target_id: Annotated[str | None, Field(default=None, max_length=64)]
     source_scope: Annotated[Literal["self", "shared", "shared_out"] | None, Field(default=None)]

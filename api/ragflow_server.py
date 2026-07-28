@@ -77,6 +77,8 @@ def signal_handler(sig, frame):
 
 if __name__ == '__main__':
     faulthandler.enable()
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
     init_root_logger("ragflow_server")
     logging.info(r"""
         ____   ___    ______ ______ __

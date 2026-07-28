@@ -499,6 +499,19 @@ def list_share_options():
         return get_error_data_result(message="Internal server error")
 
 
+@manager.route("/datasets/departments/tree", methods=["GET"])  # noqa: F821
+@login_required
+def list_department_tree():
+    try:
+        success, result = dataset_api_service.get_department_tree(_current_ruoyi_token())
+        if success:
+            return get_result(data=result)
+        return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
 @manager.route("/datasets/<dataset_id>", methods=["GET"])  # noqa: F821
 @login_required
 @add_tenant_id_to_kwargs

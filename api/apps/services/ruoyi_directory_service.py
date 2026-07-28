@@ -24,6 +24,8 @@ from rag.utils.redis_conn import REDIS_CONN
 
 
 RAGFLOW_KB_CATEGORY_DICT_TYPE = "ragflow_kb_category"
+RAGFLOW_DEPARTMENT_TREE_CACHE_KEY = "ragflow:ruoyi:department_tree:v1"
+RAGFLOW_DEPARTMENT_TREE_CACHE_TTL_SECONDS = 300
 
 
 def _dict_cache_key(dict_type: str) -> str:
@@ -86,6 +88,147 @@ def _load_dict_from_redis(dict_type: str) -> list[dict[str, Any]]:
         logging.warning("RuoYi dict Redis value is not JSON: %s", dict_type)
         return []
     return _normalize_dict_items(_extract_payload_list(payload))
+
+
+def _clean_department_value(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _department_order(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _normalize_department_tree(rows: list[Any]) -> list[dict[str, Any]]:
+    nodes: dict[str, dict[str, Any]] = {}
+
+    def visit(row: Any, parent_hint: str = "") -> None:
+        if not isinstance(row, Mapping):
+            return
+
+        department_id = _clean_department_value(row.get("deptId") or row.get("dept_id") or row.get("id"))
+        if not department_id:
+            return
+        parent_id = _clean_department_value(
+            row.get("parentId")
+            or row.get("parent_id")
+            or parent_hint
+        )
+        raw = dict(row)
+        children = raw.pop("children", None)
+        nodes[department_id] = {
+            "id": department_id,
+            "label": _clean_department_value(
+                row.get("deptName")
+                or row.get("dept_name")
+                or row.get("label")
+                or department_id
+            ),
+            "parent_id": parent_id,
+            "ancestors": _clean_department_value(row.get("ancestors")),
+            "order": _department_order(row.get("orderNum") or row.get("order_num") or row.get("order")),
+            "children": [],
+            "raw": raw,
+        }
+        if isinstance(children, list):
+            for child in children:
+                visit(child, department_id)
+
+    for row in rows:
+        visit(row)
+
+    roots: list[dict[str, Any]] = []
+    for node in nodes.values():
+        parent = nodes.get(node["parent_id"])
+        if parent and parent["id"] != node["id"]:
+            parent["children"].append(node)
+        else:
+            roots.append(node)
+
+    def sort_tree(items: list[dict[str, Any]]) -> None:
+        items.sort(key=lambda item: (item.get("order", 0), item.get("label", ""), item.get("id", "")))
+        for item in items:
+            sort_tree(item["children"])
+
+    sort_tree(roots)
+    return roots
+
+
+def _load_department_tree_from_redis() -> list[dict[str, Any]]:
+    raw = REDIS_CONN.get(RAGFLOW_DEPARTMENT_TREE_CACHE_KEY)
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        logging.warning("RuoYi department tree Redis value is not JSON")
+        return []
+    return payload if isinstance(payload, list) else []
+
+
+def list_department_tree(
+    token: str | None = None,
+    *,
+    client: "RuoyiDirectoryClient | None" = None,
+) -> list[dict[str, Any]]:
+    cached_tree = _load_department_tree_from_redis()
+    if cached_tree:
+        return cached_tree
+    if not token:
+        return []
+
+    payload = (client or RuoyiDirectoryClient.from_settings()).get("/system/dept/list", token)
+    tree = _normalize_department_tree(_extract_payload_list(payload))
+    if tree:
+        REDIS_CONN.set_obj(
+            RAGFLOW_DEPARTMENT_TREE_CACHE_KEY,
+            tree,
+            RAGFLOW_DEPARTMENT_TREE_CACHE_TTL_SECONDS,
+        )
+    return tree
+
+
+def list_department_ids(
+    department_id: str,
+    *,
+    include_children: bool,
+    token: str | None = None,
+    client: "RuoyiDirectoryClient | None" = None,
+) -> list[str]:
+    department_id = _clean_department_value(department_id)
+    if not department_id:
+        return []
+    if not include_children:
+        return [department_id]
+
+    result: list[str] = []
+
+    def collect(node: Mapping[str, Any]) -> bool:
+        node_id = _clean_department_value(node.get("id"))
+        if node_id == department_id:
+            stack = [node]
+            while stack:
+                current = stack.pop()
+                current_id = _clean_department_value(current.get("id"))
+                if current_id:
+                    result.append(current_id)
+                children = current.get("children")
+                if isinstance(children, list):
+                    stack.extend(reversed(children))
+            return True
+        children = node.get("children")
+        return isinstance(children, list) and any(
+            collect(child) for child in children if isinstance(child, Mapping)
+        )
+
+    for root in list_department_tree(token, client=client):
+        if collect(root):
+            break
+    return list(dict.fromkeys(result)) or [department_id]
 
 
 class RuoyiDirectoryClient:

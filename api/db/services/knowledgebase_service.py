@@ -22,7 +22,7 @@ from api.db.db_models import DB, Document, Knowledgebase, User, UserCanvas
 from api.db.services.common_service import CommonService
 from common.time_utils import current_timestamp, datetime_format
 from api.db.services import duplicate_name
-from api.db.services.user_service import TenantService
+from api.db.services.user_service import TenantService, UserService
 from common.misc_utils import get_uuid
 from common.constants import StatusEnum
 from api.constants import DATASET_NAME_LIMIT
@@ -49,7 +49,12 @@ class KnowledgebaseService(CommonService):
     model = Knowledgebase
 
     @classmethod
-    def _visibility_and_status_filter(cls, joined_tenant_ids, user_id):
+    def _visibility_and_status_filter(
+        cls,
+        joined_tenant_ids,
+        user_id,
+        include_admin_read_all=True,
+    ):
         """
         Build a Peewee filter expression representing knowledgebase visibility
         for a given user, combined with a valid-status constraint.
@@ -62,6 +67,10 @@ class KnowledgebaseService(CommonService):
         """
         from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 
+        status_filter = cls.model.status == StatusEnum.VALID.value
+        if include_admin_read_all and UserService.is_platform_admin(user_id):
+            return status_filter
+
         joined_tenant_ids = joined_tenant_ids or []
         visible_filter = (
             (cls.model.tenant_id.in_(joined_tenant_ids) & (cls.model.permission == TenantPermission.TEAM.value))
@@ -72,7 +81,7 @@ class KnowledgebaseService(CommonService):
             visible_filter = visible_filter | (cls.model.id.in_(acl_query))
         return (
             visible_filter
-            & (cls.model.status == StatusEnum.VALID.value)
+            & status_filter
         )
 
     @classmethod
@@ -484,7 +493,7 @@ class KnowledgebaseService(CommonService):
     @DB.connection_context()
     def get_list(cls, joined_tenant_ids, user_id,
                  page_number, items_per_page, orderby, desc, id, name, keywords, parser_id=None, category=None,
-                 department_id=None, acl_target_type=None, acl_target_id=None,
+                 department_id=None, department_ids=None, acl_target_type=None, acl_target_id=None,
                  owner_ids=None, source_scope=None, shared_by_ids=None):
         # Get list of knowledge bases with filtering and pagination
         # Args:
@@ -512,7 +521,9 @@ class KnowledgebaseService(CommonService):
             kbs = kbs.where(cls.model.parser_id == parser_id)
         if category:
             kbs = kbs.where(cls.model.category == category)
-        if department_id:
+        if department_ids:
+            kbs = kbs.where(cls.model.department_id.in_(department_ids))
+        elif department_id:
             kbs = kbs.where(cls.model.department_id == department_id)
         if owner_ids:
             kbs = kbs.where(cls.model.tenant_id.in_(owner_ids))
@@ -525,7 +536,11 @@ class KnowledgebaseService(CommonService):
         if shared_by_ids:
             kbs = kbs.where(cls.model.tenant_id.in_(shared_by_ids))
 
-        visibility_filter = cls._visibility_and_status_filter(joined_tenant_ids, user_id)
+        visibility_filter = cls._visibility_and_status_filter(
+            joined_tenant_ids,
+            user_id,
+            include_admin_read_all=source_scope != "shared",
+        )
         if source_scope == "shared_out":
             visibility_filter = visibility_filter | cls.model.id.in_(KnowledgebaseAclService.shared_out_kb_id_query(user_id))
         kbs = kbs.where(visibility_filter)
@@ -554,7 +569,7 @@ class KnowledgebaseService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def accessible(cls, kb_id, user_id):
+    def accessible(cls, kb_id, user_id, include_admin_read_all=True):
         # Check if a dataset is accessible by a user
         # Args:
         #     kb_id: Knowledge base ID
@@ -569,6 +584,9 @@ class KnowledgebaseService(CommonService):
             return False
 
         if kb.tenant_id == user_id:
+            return True
+
+        if include_admin_read_all and UserService.is_platform_admin(user_id):
             return True
 
         if kb.permission != TenantPermission.TEAM.value:

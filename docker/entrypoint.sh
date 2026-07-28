@@ -43,6 +43,7 @@ INIT_MODEL_PROVIDER_TABLES=0
 CONSUMER_NO_BEG=0
 CONSUMER_NO_END=0
 WORKERS=1
+RAGFLOW_API_MAIN_PROCESS="${RAGFLOW_API_MAIN_PROCESS:-0}"
 
 MCP_HOST="127.0.0.1"
 MCP_PORT=9382
@@ -287,12 +288,25 @@ if [[ "${ENABLE_WEBSERVER}" -eq 1 ]]; then
     echo "Starting nginx..."
     /usr/sbin/nginx
 
-    while true; do
-        echo "Attempt to start RAGFlow server..."
-        "$PY" api/ragflow_server.py ${INIT_SUPERUSER_ARGS}
-        echo "RAGFlow python server started."
-        sleep 1;
-    done &
+    if [[ "${RAGFLOW_API_MAIN_PROCESS}" == "1" && "${API_PROXY_SCHEME}" == "hybrid" ]]; then
+        echo "RAGFLOW_API_MAIN_PROCESS is disabled for API_PROXY_SCHEME=hybrid."
+        RAGFLOW_API_MAIN_PROCESS=0
+    fi
+
+    if [[ "${RAGFLOW_API_MAIN_PROCESS}" == "1" ]]; then
+        echo "RAGFlow python server will run as the container main process."
+    else
+        while true; do
+            echo "Attempt to start RAGFlow server..."
+            if "$PY" api/ragflow_server.py ${INIT_SUPERUSER_ARGS}; then
+                echo "RAGFlow python server exited with code 0; restarting in 1 second."
+            else
+                exit_code=$?
+                echo "RAGFlow python server exited with code ${exit_code}; restarting in 1 second." >&2
+            fi
+            sleep 1;
+        done &
+    fi
 
     if [[ "${API_PROXY_SCHEME}" == "hybrid" ]]; then
         while true; do
@@ -354,6 +368,11 @@ if [[ "${ENABLE_TASKEXECUTOR}" -eq 1 ]]; then
           task_exe "${i}" "${HOST_ID}" &
         done
     fi
+fi
+
+if [[ "${ENABLE_WEBSERVER}" -eq 1 && "${RAGFLOW_API_MAIN_PROCESS}" == "1" ]]; then
+    echo "Starting RAGFlow python server as container main process..."
+    exec "$PY" api/ragflow_server.py ${INIT_SUPERUSER_ARGS}
 fi
 
 wait

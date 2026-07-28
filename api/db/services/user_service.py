@@ -14,6 +14,7 @@
 #  limitations under the License.
 #
 import hashlib
+import json
 from datetime import datetime
 import logging
 
@@ -176,6 +177,27 @@ class UserService(CommonService):
         return cls.model.select().where(
             cls.model.id == user_id,
             cls.model.is_superuser == 1).count() > 0
+
+    @classmethod
+    @DB.connection_context()
+    def is_platform_admin(cls, user_id: str) -> bool:
+        user = cls.model.select(
+            cls.model.is_superuser,
+            cls.model.ruoyi_roles,
+        ).where(cls.model.id == user_id).first()
+        if not user:
+            return False
+        if bool(getattr(user, "is_superuser", False)):
+            return True
+
+        roles = getattr(user, "ruoyi_roles", None) or []
+        if isinstance(roles, str):
+            try:
+                parsed_roles = json.loads(roles)
+                roles = parsed_roles if isinstance(parsed_roles, list) else roles.split(",")
+            except (TypeError, ValueError):
+                roles = roles.split(",")
+        return "admin" in {str(role).strip().lower() for role in roles if str(role).strip()}
 
     @classmethod
     @DB.connection_context()
