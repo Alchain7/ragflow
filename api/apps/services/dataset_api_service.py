@@ -1517,8 +1517,12 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
     rerank_mdl = None
     rerank_id = search_config.get("rerank_id") or req.get("rerank_id")
     if rerank_id:
-        rerank_model_config = get_model_config_from_provider_instance(kb.tenant_id, LLMType.RERANK.value, rerank_id)
-        rerank_mdl = LLMBundle(kb.tenant_id, rerank_model_config)
+        rerank_owner_tenant_id, rerank_model_config = get_model_config_from_provider_instance_with_fallback(
+            kb.tenant_id,
+            LLMType.RERANK.value,
+            rerank_id,
+        )
+        rerank_mdl = LLMBundle(rerank_owner_tenant_id, rerank_model_config)
 
     if search_config.get("keyword", req.get("keyword", False)):
         default_chat_model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.CHAT)
@@ -1910,8 +1914,12 @@ async def search_datasets(tenant_id: str, req: dict):
     rerank_mdl = None
     rerank_id = search_config.get("rerank_id") or req.get("rerank_id")
     if rerank_id:
-        rerank_model_config = get_model_config_from_provider_instance(kb.tenant_id, LLMType.RERANK.value, rerank_id)
-        rerank_mdl = LLMBundle(kb.tenant_id, rerank_model_config)
+        rerank_owner_tenant_id, rerank_model_config = get_model_config_from_provider_instance_with_fallback(
+            kb.tenant_id,
+            LLMType.RERANK.value,
+            rerank_id,
+        )
+        rerank_mdl = LLMBundle(rerank_owner_tenant_id, rerank_model_config)
 
     if search_config.get("keyword", req.get("keyword", False)):
         default_chat_model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.CHAT)
