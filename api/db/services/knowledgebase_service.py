@@ -79,9 +79,52 @@ class KnowledgebaseService(CommonService):
         acl_query = KnowledgebaseAclService.accessible_kb_id_query(user_id)
         if acl_query is not None:
             visible_filter = visible_filter | (cls.model.id.in_(acl_query))
+        from api.db.services.knowledgebase_department_scope_service import KnowledgebaseDepartmentScopeService
+
+        department_filter = KnowledgebaseDepartmentScopeService.knowledgebase_filter(cls.model, user_id)
+        if department_filter is not None:
+            visible_filter = visible_filter | department_filter
         return (
             visible_filter
             & status_filter
+        )
+
+    @classmethod
+    def _base_accessible(
+        cls,
+        kb,
+        user_id: str,
+        *,
+        include_admin_read_all: bool = True,
+        joined_tenant_ids: set[str] | None = None,
+    ) -> bool:
+        if kb.tenant_id == user_id:
+            return True
+        if include_admin_read_all and UserService.is_platform_admin(user_id):
+            return True
+
+        from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+
+        if KnowledgebaseAclService.has_view_access(kb.id, user_id):
+            return True
+        if kb.permission != TenantPermission.TEAM.value:
+            return False
+        if joined_tenant_ids is None:
+            joined_tenant_ids = {
+                str(item.get("tenant_id") or "")
+                for item in TenantService.get_joined_tenants_by_user_id(user_id)
+            }
+        return kb.tenant_id in joined_tenant_ids
+
+    @classmethod
+    def _department_accessible(cls, kb, user_id: str) -> bool:
+        if str(getattr(kb, "approval_status", "") or "") != "approved":
+            return False
+        from api.db.services.knowledgebase_department_scope_service import KnowledgebaseDepartmentScopeService
+
+        return KnowledgebaseDepartmentScopeService.allows_department(
+            user_id,
+            getattr(kb, "department_id", ""),
         )
 
     @classmethod
@@ -215,6 +258,8 @@ class KnowledgebaseService(CommonService):
             cls.model.category,
             cls.model.department_id,
             cls.model.department_name,
+            cls.model.approval_status,
+            cls.model.approval_request_id,
             cls.model.tenant_id,
             cls.model.permission,
             cls.model.doc_num,
@@ -265,6 +310,8 @@ class KnowledgebaseService(CommonService):
             cls.model.category,
             cls.model.department_id,
             cls.model.department_name,
+            cls.model.approval_status,
+            cls.model.approval_request_id,
             cls.model.doc_num,
             cls.model.token_num,
             cls.model.chunk_num,
@@ -583,24 +630,80 @@ class KnowledgebaseService(CommonService):
         if kb.status != StatusEnum.VALID.value:
             return False
 
-        if kb.tenant_id == user_id:
+        if cls._base_accessible(
+            kb,
+            user_id,
+            include_admin_read_all=include_admin_read_all,
+        ):
             return True
+        return cls._department_accessible(kb, user_id)
 
-        if include_admin_read_all and UserService.is_platform_admin(user_id):
-            return True
+    @classmethod
+    @DB.connection_context()
+    def is_department_readonly_access(cls, kb_id: str, user_id: str) -> bool:
+        ok, kb = cls.get_by_id(kb_id)
+        if not ok or kb.status != StatusEnum.VALID.value:
+            return False
+        if cls._base_accessible(kb, user_id):
+            return False
+        return cls._department_accessible(kb, user_id)
 
-        if kb.permission != TenantPermission.TEAM.value:
-            from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
-
-            return KnowledgebaseAclService.has_view_access(kb_id, user_id)
-
-        joined_tenants = TenantService.get_joined_tenants_by_user_id(user_id)
-        if any(tenant["tenant_id"] == kb.tenant_id for tenant in joined_tenants):
-            return True
+    @classmethod
+    @DB.connection_context()
+    def get_allowed_document_ids_for_kbs(
+        cls,
+        kb_ids: list[str],
+        user_id: str,
+        *,
+        approved_only: bool,
+    ) -> list[str] | None:
+        kb_ids = list(dict.fromkeys(str(kb_id).strip() for kb_id in kb_ids if str(kb_id).strip()))
+        if not kb_ids:
+            return None
 
         from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+        from api.db.services.knowledgebase_department_scope_service import KnowledgebaseDepartmentScopeService
 
-        return KnowledgebaseAclService.has_view_access(kb_id, user_id)
+        joined_tenant_ids = {
+            str(item.get("tenant_id") or "")
+            for item in TenantService.get_joined_tenants_by_user_id(user_id)
+        }
+        base_kb_ids = []
+        department_kb_ids = []
+        for kb in cls.get_by_ids(kb_ids):
+            if kb.status != StatusEnum.VALID.value:
+                continue
+            if cls._base_accessible(kb, user_id, joined_tenant_ids=joined_tenant_ids):
+                base_kb_ids.append(kb.id)
+            if cls._department_accessible(kb, user_id):
+                department_kb_ids.append(kb.id)
+
+        allowed_doc_ids: list[str] = []
+        base_acl_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(base_kb_ids, user_id)
+        if base_kb_ids:
+            if base_acl_doc_ids is None and not approved_only and not department_kb_ids:
+                return None
+            query = Document.select(Document.id).where(Document.kb_id.in_(base_kb_ids))
+            if base_acl_doc_ids is not None:
+                query = query.where(Document.id.in_(base_acl_doc_ids))
+            if approved_only:
+                query = query.where(Document.approval_status == "approved")
+            allowed_doc_ids.extend(row.id for row in query)
+
+        if department_kb_ids:
+            department_filter = KnowledgebaseDepartmentScopeService.document_filter(
+                Document,
+                user_id,
+                approved_only=True,
+            )
+            if department_filter is not None:
+                query = Document.select(Document.id).where(
+                    Document.kb_id.in_(department_kb_ids),
+                    department_filter,
+                )
+                allowed_doc_ids.extend(row.id for row in query)
+
+        return list(dict.fromkeys(allowed_doc_ids))
 
     @classmethod
     @DB.connection_context()

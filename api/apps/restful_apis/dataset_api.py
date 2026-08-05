@@ -27,6 +27,7 @@ from api.utils.api_utils import (
     get_error_data_result,
     get_integration_error_result,
     get_json_result,
+    get_request_json,
     get_result,
 )
 from api.utils.pagination_utils import validate_rest_api_page_size
@@ -42,6 +43,7 @@ from api.utils.validation_utils import (
 )
 from api.apps.services import dataset_api_service
 from api.apps.services.knowledge_storage_quota_service import KnowledgeStorageQuotaError, KnowledgeStorageQuotaService
+from api.db.services.knowledgebase_approval_service import KnowledgebaseApprovalService
 from common.misc_utils import thread_pool_exec
 
 
@@ -53,6 +55,20 @@ def _current_ruoyi_token():
     if authorization[:7].lower() == "bearer ":
         return authorization.split(maxsplit=1)[1].strip()
     return authorization.strip()
+
+
+def _approval_configuration_forbidden():
+    return get_error_data_result(
+        message="You do not have permission to manage knowledgebase approval settings.",
+        code=RetCode.AUTHENTICATION_ERROR,
+    )
+
+
+def _approval_review_forbidden():
+    return get_error_data_result(
+        message="You do not have permission to review this knowledgebase approval request.",
+        code=RetCode.AUTHENTICATION_ERROR,
+    )
 
 
 def _retrieval_request_id():
@@ -82,6 +98,7 @@ def _retrieval_error(code, error_code, message, http_status, retryable=False, re
 
 def _retrieval_service_error(message, request_id=None):
     mappings = {
+        "DATASET_APPROVAL_PENDING": (40901, "DATASET_APPROVAL_PENDING", "Knowledgebase approval is pending.", 409, False),
         "NO_ACCESSIBLE_DATASET": (40301, "NO_ACCESSIBLE_DATASET", "当前用户没有可检索的知识库", 403, False),
         "Datasets not found!": (40401, "DATASET_NOT_FOUND", "知识库不存在或已被删除", 404, False),
         "Invalid search_id": (40402, "SEARCH_CONFIG_NOT_FOUND", "检索配置不存在", 404, False),
@@ -102,6 +119,211 @@ def _retrieval_exception_error(error, request_id=None):
     if "not_found" in message or "index_not_found" in message or "index is not ready" in message:
         return _retrieval_error(50302, "INDEX_NOT_READY", "知识库索引尚未完成", 503, True, request_id=request_id)
     return _retrieval_error(50301, "SERVICE_UNAVAILABLE", "检索服务暂时不可用", 503, True, request_id=request_id)
+
+
+def _current_user_object():
+    """Resolve Flask-Login's LocalProxy before work moves to a worker thread."""
+    resolver = getattr(current_user, "_get_current_object", None)
+    return resolver() if resolver else current_user
+
+
+def _approval_int_arg(name: str):
+    value = request.args.get(name)
+    if value in (None, ""):
+        return None
+    return int(value)
+
+
+def _approval_bool_arg(name: str) -> bool:
+    return str(request.args.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+@manager.route("/datasets/approval/config-admins", methods=["GET"])  # noqa: F821
+@login_required
+def list_approval_config_admins():
+    """List users whose synchronized RuoYi permissions can manage approval policy."""
+    return get_result(data={"items": KnowledgebaseApprovalService.list_config_admins()})
+
+
+@manager.route("/datasets/approval/access", methods=["GET"])  # noqa: F821
+@login_required
+def get_approval_access():
+    return get_result(
+        data={
+            "can_manage": KnowledgebaseApprovalService.has_config_permission(current_user),
+            "can_review": KnowledgebaseApprovalService.has_review_permission(current_user),
+        }
+    )
+
+
+@manager.route("/datasets/approval/reviewers", methods=["GET"])  # noqa: F821
+@login_required
+def list_approval_reviewers():
+    if not KnowledgebaseApprovalService.has_config_permission(current_user):
+        return _approval_configuration_forbidden()
+    return get_result(
+        data={
+            "items": KnowledgebaseApprovalService.list_reviewer_configs(),
+            "config_admins": KnowledgebaseApprovalService.list_config_admins(),
+        }
+    )
+
+
+@manager.route("/datasets/approval/reviewers", methods=["PUT"])  # noqa: F821
+@login_required
+async def replace_approval_reviewers():
+    if not KnowledgebaseApprovalService.has_config_permission(current_user):
+        return _approval_configuration_forbidden()
+    req = await get_request_json()
+    items = (req or {}).get("items")
+    if not isinstance(items, list):
+        return get_error_argument_result("`items` must be a list.")
+    try:
+        result = await thread_pool_exec(
+            KnowledgebaseApprovalService.replace_reviewers,
+            items,
+            _current_user_object(),
+        )
+        return get_result(data={"items": result})
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
+    except Exception as exc:
+        logging.exception("Failed to replace knowledgebase approval reviewers")
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+
+
+@manager.route("/datasets/approval/requests", methods=["GET"])  # noqa: F821
+@login_required
+async def list_approval_requests():
+    if not KnowledgebaseApprovalService.has_review_permission(current_user):
+        return _approval_review_forbidden()
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        page_size = validate_rest_api_page_size(int(request.args.get("page_size", 30)))
+        created_from = _approval_int_arg("created_from")
+        created_to = _approval_int_arg("created_to")
+    except ValueError:
+        return get_error_argument_result("Approval pagination and time filters must be integers.")
+    items, total = await thread_pool_exec(
+        KnowledgebaseApprovalService.list_requests,
+        _current_user_object(),
+        request.args.get("status") or None,
+        request.args.get("resource_type") or None,
+        page,
+        page_size,
+        _current_ruoyi_token(),
+        _approval_bool_arg("reviewed_by_me"),
+        request.args.get("keyword") or None,
+        request.args.get("department_id") or None,
+        _approval_bool_arg("include_children"),
+        created_from,
+        created_to,
+    )
+    return get_result(
+        data={
+            "total": total,
+            "items": [KnowledgebaseApprovalService.request_to_dict(item) for item in items],
+        }
+    )
+
+
+@manager.route("/datasets/approval/my-submissions", methods=["GET"])  # noqa: F821
+@login_required
+async def list_my_approval_submissions():
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        page_size = validate_rest_api_page_size(int(request.args.get("page_size", 30)))
+        created_from = _approval_int_arg("created_from")
+        created_to = _approval_int_arg("created_to")
+    except ValueError:
+        return get_error_argument_result("Approval pagination and time filters must be integers.")
+    items, total = await thread_pool_exec(
+        KnowledgebaseApprovalService.list_submitted_requests,
+        _current_user_object(),
+        request.args.get("status") or None,
+        request.args.get("resource_type") or None,
+        page,
+        page_size,
+        request.args.get("keyword") or None,
+        request.args.get("department_id") or None,
+        _approval_bool_arg("include_children"),
+        created_from,
+        created_to,
+        _current_ruoyi_token(),
+    )
+    return get_result(
+        data={
+            "total": total,
+            "items": [KnowledgebaseApprovalService.request_to_dict(item) for item in items],
+        }
+    )
+
+
+async def _decide_approval_request(request_id: str, approved: bool):
+    req = await get_request_json()
+    reason = str((req or {}).get("reason") or "")
+    try:
+        result = await thread_pool_exec(
+            KnowledgebaseApprovalService.decide,
+            request_id,
+            _current_user_object(),
+            approved,
+            reason,
+            _current_ruoyi_token(),
+        )
+        return get_result(data=KnowledgebaseApprovalService.request_to_dict(result))
+    except PermissionError:
+        return _approval_review_forbidden()
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
+    except Exception as exc:
+        logging.exception("Failed to decide knowledgebase approval request")
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+
+
+@manager.route("/datasets/approval/requests/<request_id>/approve", methods=["POST"])  # noqa: F821
+@login_required
+async def approve_approval_request(request_id):
+    return await _decide_approval_request(request_id, True)
+
+
+@manager.route("/datasets/approval/requests/<request_id>/reject", methods=["POST"])  # noqa: F821
+@login_required
+async def reject_approval_request(request_id):
+    return await _decide_approval_request(request_id, False)
+
+
+@manager.route("/datasets/approval/requests/<request_id>/withdraw", methods=["POST"])  # noqa: F821
+@login_required
+async def withdraw_approval_request(request_id):
+    try:
+        await thread_pool_exec(
+            KnowledgebaseApprovalService.withdraw,
+            request_id,
+            _current_user_object(),
+        )
+        return get_result(data=True)
+    except PermissionError:
+        return get_error_data_result(message="Only the submitter can withdraw this request.", code=RetCode.AUTHENTICATION_ERROR)
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
+
+
+@manager.route("/datasets/approval/requests/<request_id>/resubmit", methods=["POST"])  # noqa: F821
+@login_required
+async def resubmit_approval_request(request_id):
+    try:
+        result = await thread_pool_exec(
+            KnowledgebaseApprovalService.resubmit,
+            request_id,
+            _current_user_object(),
+            _current_ruoyi_token(),
+        )
+        return get_result(data=KnowledgebaseApprovalService.request_to_dict(result))
+    except PermissionError:
+        return get_error_data_result(message="Only the submitter can resubmit this request.", code=RetCode.AUTHENTICATION_ERROR)
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
 
 
 @manager.route("/datasets/storage-quota", methods=["GET"])  # noqa: F821
@@ -230,7 +452,12 @@ async def create(tenant_id: str = None):
     try:
         if not tenant_id:
             tenant_id = current_user.id
-        success, result = await dataset_api_service.create_dataset(tenant_id, req, user=current_user)
+        success, result = await dataset_api_service.create_dataset(
+            tenant_id,
+            req,
+            user=current_user,
+            token=_current_ruoyi_token(),
+        )
         if success:
             return get_result(data=result)
         else:
@@ -488,7 +715,15 @@ def list_share_options():
         keyword = request.args.get("keyword", "")
         page = int(request.args.get("page", 1))
         page_size = validate_rest_api_page_size(int(request.args.get("page_size", 20)))
-        success, result = dataset_api_service.get_share_options(_current_ruoyi_token(), target_type, keyword, page, page_size)
+        success, result = dataset_api_service.get_share_options(
+            _current_ruoyi_token(),
+            target_type,
+            keyword,
+            page,
+            page_size,
+            request.args.get("dataset_id", ""),
+            str(getattr(current_user, "id", "") or ""),
+        )
         if success:
             return get_result(data=result)
         return get_error_data_result(message=result)
@@ -517,7 +752,12 @@ def list_department_tree():
 @add_tenant_id_to_kwargs
 def get_dataset(tenant_id, dataset_id):
     try:
-        success, result = dataset_api_service.get_dataset(dataset_id, tenant_id)
+        success, result = dataset_api_service.get_dataset(
+            dataset_id,
+            tenant_id,
+            current_user,
+            _current_ruoyi_token(),
+        )
         if success:
             return get_result(data=result)
         else:

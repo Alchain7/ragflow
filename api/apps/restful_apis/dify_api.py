@@ -14,10 +14,12 @@
 #  limitations under the License.
 #
 
+import asyncio
 import json
 import logging
 import re
 import time
+from contextlib import suppress
 
 from quart import Response, g, request
 
@@ -55,6 +57,8 @@ _SERVER_MANAGED_DIFY_INPUTS = (
 
 
 logger = logging.getLogger(__name__)
+
+_DIFY_PROGRESS_HEARTBEAT_SECONDS = 5.0
 
 
 async def _current_ruoyi_token() -> str:
@@ -358,18 +362,114 @@ async def chat_with_dify_app(app_id):
             "status": "",
         }
         completed = False
+        started_at = time.monotonic()
+        last_event_at = started_at
+        pending_next_event = None
+
+        def build_payload(
+            *,
+            event_answer: str = "",
+            final: bool = False,
+            agent_progress: dict | None = None,
+        ) -> dict:
+            payload = {
+                "answer": event_answer,
+                "dify_app_id": app_id,
+                "dify_conversation_id": metadata["conversation_id"],
+                "dify_mode": stream.mode,
+                "final": final,
+                "id": message_id,
+                "session_id": session_id,
+                "chat_id": chat_id,
+                "reference": {"chunks": [], "doc_aggs": []},
+                **{key: value for key, value in metadata.items() if value},
+            }
+            if agent_progress:
+                payload["agent_progress"] = agent_progress
+            return payload
+
+        def progress(
+            stage: str,
+            message: str,
+            *,
+            source: dict | None = None,
+        ) -> dict:
+            now = time.monotonic()
+            result = {
+                "stage": stage,
+                "message": message,
+                "elapsed_seconds": int(now - started_at),
+                "silent_seconds": int(now - last_event_at),
+            }
+            if source:
+                for key in ("node_name", "upstream_event"):
+                    value = source.get(key)
+                    if value:
+                        result[key] = str(value)
+            return result
+
+        def as_sse(payload: dict, *, code: int = 0, message: str = "success"):
+            body = {"code": code, "message": message, "data": payload}
+            return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+
         try:
-            while True:
-                has_event, event = await thread_pool_exec(
-                    _next_stream_event, stream.events
+            yield as_sse(
+                build_payload(
+                    agent_progress=progress("accepted", "Agent 已接收请求")
                 )
+            )
+
+            while True:
+                if pending_next_event is None:
+                    pending_next_event = asyncio.create_task(
+                        thread_pool_exec(_next_stream_event, stream.events)
+                    )
+                try:
+                    has_event, event = await asyncio.wait_for(
+                        asyncio.shield(pending_next_event),
+                        timeout=_DIFY_PROGRESS_HEARTBEAT_SECONDS,
+                    )
+                    pending_next_event = None
+                except asyncio.TimeoutError:
+                    elapsed_seconds = int(time.monotonic() - started_at)
+                    progress_message = (
+                        "Agent 执行时间较长，仍在等待返回"
+                        if elapsed_seconds >= 30
+                        else "Agent 正在处理"
+                    )
+                    yield as_sse(
+                        build_payload(
+                            agent_progress=progress(
+                                "running",
+                                progress_message,
+                            )
+                        )
+                    )
+                    continue
+
                 if not has_event:
                     break
+                last_event_at = time.monotonic()
                 event_answer = str(event.get("answer") or "")
                 event_final = bool(event.get("final"))
                 for key in metadata:
                     if event.get(key):
                         metadata[key] = str(event[key])
+
+                event_progress = event.get("agent_progress")
+                if isinstance(event_progress, dict):
+                    yield as_sse(
+                        build_payload(
+                            agent_progress=progress(
+                                str(event_progress.get("stage") or "running"),
+                                str(
+                                    event_progress.get("message")
+                                    or "Agent 正在处理"
+                                ),
+                                source=event_progress,
+                            )
+                        )
+                    )
 
                 if event_answer:
                     answer = (
@@ -377,19 +477,7 @@ async def chat_with_dify_app(app_id):
                         if answer and event_answer.startswith(answer)
                         else answer + event_answer
                     )
-                    payload = {
-                        "answer": event_answer,
-                        "dify_app_id": app_id,
-                        "dify_conversation_id": metadata["conversation_id"],
-                        "dify_mode": stream.mode,
-                        "final": False,
-                        "id": message_id,
-                        "session_id": session_id,
-                        "chat_id": chat_id,
-                        "reference": {"chunks": [], "doc_aggs": []},
-                        **{key: value for key, value in metadata.items() if value},
-                    }
-                    yield f"data: {json.dumps({'code': 0, 'message': 'success', 'data': payload}, ensure_ascii=False)}\n\n"
+                    yield as_sse(build_payload(event_answer=event_answer))
 
                 if event_final:
                     completed = True
@@ -415,19 +503,12 @@ async def chat_with_dify_app(app_id):
                 dify_conversation_id=metadata["conversation_id"],
                 dify_mode=stream.mode,
             )
-            final_payload = {
-                "answer": "",
-                "dify_app_id": app_id,
-                "dify_conversation_id": metadata["conversation_id"],
-                "dify_mode": stream.mode,
-                "final": True,
-                "id": message_id,
-                "session_id": session_id,
-                "chat_id": chat_id,
-                "reference": {"chunks": [], "doc_aggs": []},
-                **{key: value for key, value in metadata.items() if value},
-            }
-            yield f"data: {json.dumps({'code': 0, 'message': 'success', 'data': final_payload}, ensure_ascii=False)}\n\n"
+            yield as_sse(
+                build_payload(
+                    final=True,
+                    agent_progress=progress("completed", "Agent 执行完成"),
+                )
+            )
             yield 'data: {"code":0,"message":"success","data":true}\n\n'
         except DifyVisibleAppsError as exc:
             logger.warning(
@@ -452,10 +533,20 @@ async def chat_with_dify_app(app_id):
                 "request_id": exc.request_id or metadata["request_id"],
                 "trace_session_id": trace_session_id,
                 "reference": {"chunks": [], "doc_aggs": []},
+                "agent_progress": progress("failed", "Agent 执行失败"),
             }
-            yield f"data: {json.dumps({'code': exc.http_status * 100 + 2, 'message': str(exc), 'data': payload}, ensure_ascii=False)}\n\n"
+            yield as_sse(
+                payload,
+                code=exc.http_status * 100 + 2,
+                message=str(exc),
+            )
             yield 'data: {"code":0,"message":"success","data":true}\n\n'
         finally:
+            if pending_next_event is not None:
+                if not pending_next_event.done():
+                    pending_next_event.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await pending_next_event
             close = getattr(stream, "close", None)
             if callable(close):
                 await thread_pool_exec(close)

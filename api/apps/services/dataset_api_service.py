@@ -18,17 +18,24 @@ import json
 import math
 import os
 import re
+from types import SimpleNamespace
 
+from api.db import TenantPermission
 from api.apps.services import model_config_service
 from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance, get_model_config_from_provider_instance_with_fallback
 from common.constants import LLMType, PAGERANK_FLD
 from common import settings
-from api.db.db_models import File
+from api.db.db_models import Document, File
 from api.db.services.department_service import MissingDepartmentError, UserDepartmentService
 from api.db.services.document_service import DocumentService, queue_raptor_o_graphrag_tasks
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+from api.db.services.knowledgebase_approval_service import (
+    APPROVED,
+    KnowledgebaseApprovalService,
+)
+from api.db.services.knowledgebase_department_scope_service import KnowledgebaseDepartmentScopeService
 from api.db.services.knowledgebase_normal_role_sync_service import KnowledgebaseNormalRoleSyncService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.connector_service import Connector2KbService
@@ -80,7 +87,12 @@ def _bool_arg(value) -> bool:
     return bool(value)
 
 
-def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
+def _decorate_dataset_response(
+    data: dict,
+    tenant_id: str,
+    ruoyi_token: str | None = None,
+    approval_reviewer_cache: dict[str, list[dict]] | None = None,
+) -> dict:
     is_owner = data.get("tenant_id") == tenant_id
     owner_id = data.get("tenant_id") or ""
     owner_name = data.get("nickname") or ""
@@ -92,6 +104,10 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
 
     dataset_id = data.get("id") or ""
     access_level = "owner" if is_owner else KnowledgebaseAclService.get_effective_access_level(dataset_id, tenant_id)
+    is_department_readonly = (
+        not is_owner
+        and KnowledgebaseService.is_department_readonly_access(dataset_id, tenant_id)
+    )
     is_admin_readonly = (
         not is_owner
         and UserService.is_platform_admin(tenant_id)
@@ -107,11 +123,28 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
     data["can_edit"] = can_edit
     data["readonly"] = not can_edit
     data["is_admin_readonly"] = is_admin_readonly
+    data["is_department_readonly"] = is_department_readonly
     data["creator"] = {"id": owner_id, "name": owner_name}
     data["creator_name"] = owner_name
+    department_id = str(data.get("department_id") or "")
+    if approval_reviewer_cache is not None and department_id in approval_reviewer_cache:
+        approval_reviewers = approval_reviewer_cache[department_id]
+    else:
+        approval_reviewers = KnowledgebaseApprovalService.list_reviewers_for_department(
+            department_id,
+            ruoyi_token,
+        )
+        if approval_reviewer_cache is not None:
+            approval_reviewer_cache[department_id] = approval_reviewers
+    data["approval_reviewers"] = approval_reviewers
+    data["has_approval_reviewer"] = bool(approval_reviewers)
     if is_owner:
         data["source_type"] = "self"
         data["source_label"] = "自建"
+        data["shared_by"] = {"id": "", "name": ""}
+    elif is_department_readonly:
+        data["source_type"] = "department_readonly"
+        data["source_label"] = "部门范围只读"
         data["shared_by"] = {"id": "", "name": ""}
     elif is_admin_readonly:
         data["source_type"] = "admin_readonly"
@@ -122,6 +155,10 @@ def _decorate_dataset_response(data: dict, tenant_id: str) -> dict:
         data["source_type"] = "shared"
         data["source_label"] = f"{shared_by_name}分享"
         data["shared_by"] = {"id": owner_id, "name": shared_by_name}
+        data["share_description"] = KnowledgebaseAclService.get_effective_share_description(
+            dataset_id,
+            tenant_id,
+        )
     if not KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(data):
         data["normal_role_sync"] = KnowledgebaseNormalRoleSyncService.refresh_status(data.get("id") or "")
     return data
@@ -135,8 +172,12 @@ def _resolve_accessible_dataset_ids(dataset_ids: list[str], user_id: str) -> tup
 
 
 def _get_acl_doc_ids(kb_ids: list[str], user_id: str, requested_doc_ids: list[str] | None = None) -> list[str] | None:
-    allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(kb_ids, user_id)
-    return KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, requested_doc_ids)
+    effective_doc_ids = KnowledgebaseService.get_allowed_document_ids_for_kbs(
+        kb_ids,
+        user_id,
+        approved_only=True,
+    )
+    return KnowledgebaseAclService.merge_allowed_doc_ids(effective_doc_ids, requested_doc_ids)
 
 
 def _as_response_array(value) -> list:
@@ -228,7 +269,7 @@ def _normalize_search_result(ranks: dict, kbs: list, size: int) -> dict:
     return ranks
 
 
-async def create_dataset(tenant_id: str, req: dict, user=None):
+async def create_dataset(tenant_id: str, req: dict, user=None, token: str | None = None):
     """
     Create a new dataset.
 
@@ -262,7 +303,8 @@ async def create_dataset(tenant_id: str, req: dict, user=None):
         req.update(UserDepartmentService.required_department_fields(tenant_id))
     except MissingDepartmentError as exc:
         return False, str(exc)
-
+    # Empty knowledgebases are immediately usable; approval begins when content is added.
+    req["approval_status"] = APPROVED
     e, create_dict = KnowledgebaseService.create_with_name(name=req.pop("name", None), tenant_id=tenant_id, parser_id=req.pop("parser_id", None), **req)
 
     if not e:
@@ -294,7 +336,7 @@ async def create_dataset(tenant_id: str, req: dict, user=None):
     if not ok:
         return False, "Dataset created failed"
     response_data = remap_dictionary_keys(k.to_dict())
-    _decorate_dataset_response(response_data, tenant_id)
+    _decorate_dataset_response(response_data, tenant_id, token)
     return True, response_data
 
 
@@ -377,7 +419,7 @@ async def delete_datasets(tenant_id: str, ids: list = None, delete_all: bool = F
     return True, {"success_count": success_count, "errors": errors[:5]}
 
 
-def get_dataset(dataset_id: str, tenant_id: str):
+def get_dataset(dataset_id: str, tenant_id: str, user=None, token: str | None = None):
     """
     Get a single dataset.
 
@@ -388,7 +430,13 @@ def get_dataset(dataset_id: str, tenant_id: str):
     if not dataset_id:
         return False, 'Lack of "Dataset ID"'
 
+    is_approval_reviewer = False
     if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+        is_approval_reviewer = bool(
+            user
+            and KnowledgebaseApprovalService.can_read_dataset(user, dataset_id, token)
+        )
+    if not KnowledgebaseService.accessible(dataset_id, tenant_id) and not is_approval_reviewer:
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
@@ -398,7 +446,8 @@ def get_dataset(dataset_id: str, tenant_id: str):
     response_data = remap_dictionary_keys(kb.to_dict())
     response_data["size"] = DocumentService.get_total_size_by_kb_id(dataset_id)
     response_data["connectors"] = list(Connector2KbService.list_connectors(dataset_id))
-    _decorate_dataset_response(response_data, tenant_id)
+    response_data["is_approval_reviewer"] = is_approval_reviewer
+    _decorate_dataset_response(response_data, tenant_id, token)
     return True, response_data
 
 
@@ -444,6 +493,8 @@ async def update_dataset(tenant_id: str, dataset_id: str, req: dict):
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok or not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能修改配置"
 
     # Extract ext field for additional parameters
     ext_fields = req.pop("ext", {})
@@ -648,6 +699,7 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
     users = UserService.get_by_ids([m["tenant_id"] for m in kbs])
     user_map = {m.id: m.to_dict() for m in users}
     response_data_list = []
+    approval_reviewer_cache: dict[str, list[dict]] = {}
     for kb in kbs:
         user_dict = user_map.get(kb["tenant_id"], {})
         kb.update({
@@ -655,7 +707,14 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
             "tenant_avatar": user_dict.get("avatar", ""),
             "category_label": category_labels.get(kb.get("category"), kb.get("category") or ""),
         })
-        response_data_list.append(_decorate_dataset_response(remap_dictionary_keys(kb), tenant_id))
+        response_data_list.append(
+            _decorate_dataset_response(
+                remap_dictionary_keys(kb),
+                tenant_id,
+                ruoyi_token,
+                approval_reviewer_cache,
+            )
+        )
     return True, {"data": response_data_list, "total": total}
 
 
@@ -766,12 +825,16 @@ def _search_local_share_options(target_type: str, keyword: str = "", page: int =
                     or target_id
                 ),
                 "description": _clean_share_option_text(getattr(user, "id_card", "")),
+                "department_id": _clean_share_option_text(getattr(user, "org_code", "")),
+                "department_name": _clean_share_option_text(getattr(user, "org_name", "")),
                 "raw": {
                     "ragflow_user_id": _clean_share_option_text(getattr(user, "id", "")),
                     "ruoyi_user_id": _clean_share_option_text(getattr(user, "ruoyi_user_id", "")),
                     "id_card": _clean_share_option_text(getattr(user, "id_card", "")),
                     "name": _clean_share_option_text(getattr(user, "name", "")),
                     "nickname": _clean_share_option_text(getattr(user, "nickname", "")),
+                    "org_code": _clean_share_option_text(getattr(user, "org_code", "")),
+                    "org_name": _clean_share_option_text(getattr(user, "org_name", "")),
                 },
             }
             if _share_option_matches_keyword(item, keyword):
@@ -804,19 +867,204 @@ def _can_manage_dataset_acl(dataset_id: str, tenant_id: str) -> bool:
     return KnowledgebaseService.is_owner(dataset_id, tenant_id)
 
 
-def get_share_options(ruoyi_token: str, target_type: str, keyword: str = "", page: int = 1, page_size: int = 20):
-    if not ruoyi_token:
-        return False, "RuoYi token is required"
-    try:
-        result = search_share_options(target_type, ruoyi_token, keyword, page, page_size)
-    except ValueError:
-        raise
-    except Exception as exc:
-        logging.warning("Failed to load RuoYi share options, fallback to local users: %s", exc)
-        result = {"items": [], "total": 0}
-    if result.get("items") or int(result.get("total") or 0) > 0:
-        return True, result
-    return True, _search_local_share_options(target_type, keyword, page, page_size)
+def _share_option_user_map() -> dict[str, object]:
+    result = {}
+    for user in _get_local_synced_users() or []:
+        for subject_id in (
+            _clean_share_option_text(getattr(user, "id", "")),
+            _clean_share_option_text(getattr(user, "ruoyi_user_id", "")),
+        ):
+            if subject_id:
+                result[subject_id] = user
+    return result
+
+
+def _acl_access_details(items: list[dict], user) -> dict:
+    subject = KnowledgebaseAclService.build_subject(user)
+    matched = [
+        item
+        for item in items
+        if KnowledgebaseAclService.row_matches_subject(SimpleNamespace(**item), subject)
+    ]
+    levels = {item.get("access_level") for item in matched}
+    access_level = "editor" if "editor" in levels else "viewer" if "viewer" in levels else None
+    sources = list(
+        dict.fromkeys(
+            str(item.get("target_type") or "").strip().lower()
+            for item in matched
+            if str(item.get("target_type") or "").strip()
+        )
+    )
+    return {
+        "access_level": access_level,
+        "sources": sources,
+        "direct_user": "user" in sources,
+    }
+
+
+def _readonly_access_source(kb, user) -> tuple[str, str] | None:
+    user_id = str(getattr(user, "id", "") or "").strip()
+    if not user_id:
+        return None
+    if UserService.is_platform_admin(user_id):
+        return "admin", "管理员已有只读权限"
+    if (
+        str(getattr(kb, "approval_status", "") or "") == APPROVED
+        and KnowledgebaseDepartmentScopeService.allows_department(
+            user_id,
+            getattr(kb, "department_id", ""),
+        )
+    ):
+        return "data_scope", "已有数据权限"
+    if getattr(kb, "permission", "") == TenantPermission.TEAM.value:
+        joined_tenant_ids = {
+            str(item.get("tenant_id") or "")
+            for item in TenantService.get_joined_tenants_by_user_id(user_id)
+        }
+        if str(getattr(kb, "tenant_id", "") or "") in joined_tenant_ids:
+            return "team", "已有团队只读权限"
+    return None
+
+
+def _annotate_dataset_share_options(dataset_id: str, tenant_id: str, target_type: str, result: dict):
+    if not _can_manage_dataset_acl(dataset_id, tenant_id):
+        return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    exists, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not exists:
+        return False, f"Dataset '{dataset_id}' does not exist"
+
+    acl_items = KnowledgebaseAclService.list_by_kb_id(dataset_id)
+    users_by_subject_id = _share_option_user_map() if target_type == "user" else {}
+    annotated = []
+    for option in result.get("items") or []:
+        item = dict(option)
+        target_id = _clean_share_option_text(item.get("id"))
+        exact_rows = [
+            row
+            for row in acl_items
+            if row.get("target_type") == target_type and row.get("target_id") == target_id
+        ]
+        item.update(
+            share_status="available",
+            share_status_label="",
+            share_disabled=False,
+            share_reason="",
+            existing_access_level=None,
+            upgrade_required=False,
+        )
+
+        if target_type == "dept":
+            item["existing_shares"] = [
+                {
+                    "include_children": bool(row.get("include_children")),
+                    "access_level": row.get("access_level") or "viewer",
+                }
+                for row in exact_rows
+            ]
+            if exact_rows:
+                item.update(
+                    share_status="direct",
+                    share_status_label="已有分享规则",
+                    share_reason="该部门已存在分享规则，可使用另一种下级范围",
+                )
+            annotated.append(item)
+            continue
+
+        if target_type == "role":
+            if exact_rows:
+                item.update(
+                    share_status="direct",
+                    share_status_label="已分享",
+                    share_disabled=True,
+                    share_reason="该角色已经在当前分享名单中",
+                    existing_access_level=max(
+                        (row.get("access_level") or "viewer" for row in exact_rows),
+                        key=lambda level: 1 if level == "editor" else 0,
+                    ),
+                )
+            annotated.append(item)
+            continue
+
+        target_user = users_by_subject_id.get(target_id)
+        if target_user and str(getattr(target_user, "id", "") or "") == str(kb.tenant_id):
+            item.update(
+                share_status="owner",
+                share_status_label="知识库创建者",
+                share_disabled=True,
+                share_reason="该用户是知识库创建者，无需分享",
+                existing_access_level="editor",
+            )
+            annotated.append(item)
+            continue
+
+        if target_user:
+            details = _acl_access_details(acl_items, target_user)
+            access_level = details["access_level"]
+            sources = details["sources"]
+            if details["direct_user"]:
+                item.update(
+                    share_status="direct",
+                    share_status_label="已分享",
+                    share_disabled=True,
+                    share_reason="该用户已经在当前分享名单中",
+                    existing_access_level=access_level,
+                )
+            elif access_level:
+                source_label = "角色" if "role" in sources else "部门"
+                item.update(
+                    share_status="inherited",
+                    share_status_label="已分享",
+                    share_disabled=access_level == "editor",
+                    share_reason=f"该用户已经通过{source_label}获得{('编辑' if access_level == 'editor' else '只读')}权限",
+                    existing_access_level=access_level,
+                    upgrade_required=access_level == "viewer",
+                )
+            else:
+                readonly_source = _readonly_access_source(kb, target_user)
+                if readonly_source:
+                    source, label = readonly_source
+                    item.update(
+                        share_status=source,
+                        share_status_label=label,
+                        share_reason=f"该用户{label}，仅允许升级为编辑权限",
+                        existing_access_level="viewer",
+                        upgrade_required=True,
+                    )
+        elif exact_rows:
+            item.update(
+                share_status="direct",
+                share_status_label="已分享",
+                share_disabled=True,
+                share_reason="该用户已经在当前分享名单中",
+                existing_access_level=exact_rows[0].get("access_level") or "viewer",
+            )
+        annotated.append(item)
+
+    return True, {**result, "items": annotated}
+
+
+def get_share_options(
+    ruoyi_token: str,
+    target_type: str,
+    keyword: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    dataset_id: str = "",
+    tenant_id: str = "",
+):
+    result = {"items": [], "total": 0}
+    if ruoyi_token:
+        try:
+            result = search_share_options(target_type, ruoyi_token, keyword, page, page_size)
+        except ValueError:
+            raise
+        except Exception as exc:
+            logging.warning("Failed to load RuoYi share options, fallback to local users: %s", exc)
+    if not result.get("items"):
+        result = _search_local_share_options(target_type, keyword, page, page_size)
+    if dataset_id:
+        return _annotate_dataset_share_options(dataset_id, tenant_id, target_type, result)
+    return True, result
 
 
 
@@ -826,9 +1074,110 @@ def get_dataset_acl(dataset_id: str, tenant_id: str):
     return True, KnowledgebaseAclService.list_by_kb_id(dataset_id)
 
 
+def _validate_dataset_acl_recipients(dataset_id: str, items: list[dict]) -> str:
+    exists, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not exists:
+        return f"Dataset '{dataset_id}' does not exist"
+
+    current_items = KnowledgebaseAclService.list_by_kb_id(dataset_id)
+    current_keys = {
+        (
+            item.get("target_type"),
+            item.get("target_id"),
+            bool(item.get("include_children")),
+        )
+        for item in current_items
+    }
+    normalized_items = []
+    seen_keys = set()
+    for item in items or []:
+        normalized = KnowledgebaseAclService.normalize_item(
+            item,
+            kb_id=dataset_id,
+            created_by=str(getattr(kb, "tenant_id", "") or ""),
+        )
+        key = (
+            normalized["target_type"],
+            normalized["target_id"],
+            bool(normalized["include_children"]),
+        )
+        if key in seen_keys:
+            return f"分享对象重复：{normalized['target_name'] or normalized['target_id']}"
+        seen_keys.add(key)
+        normalized_items.append(normalized)
+
+    users_by_subject_id = _share_option_user_map()
+    inherited_rows = [
+        SimpleNamespace(**item)
+        for item in normalized_items
+        if item["target_type"] in {"role", "dept"}
+    ]
+    conflicts = []
+    for item in normalized_items:
+        if item["target_type"] != "user":
+            continue
+        key = ("user", item["target_id"], False)
+        if key in current_keys:
+            continue
+        target_user = users_by_subject_id.get(item["target_id"])
+        if not target_user:
+            continue
+
+        target_name = item["target_name"] or item["target_id"]
+        if str(getattr(target_user, "id", "") or "") == str(kb.tenant_id):
+            conflicts.append((target_name, "知识库创建者"))
+            continue
+
+        subject = KnowledgebaseAclService.build_subject(target_user)
+        matched_rows = [
+            row
+            for row in inherited_rows
+            if KnowledgebaseAclService.row_matches_subject(row, subject)
+        ]
+        inherited_levels = {row.access_level for row in matched_rows}
+        inherited_level = (
+            "editor"
+            if "editor" in inherited_levels
+            else "viewer"
+            if "viewer" in inherited_levels
+            else None
+        )
+        source = ""
+        if inherited_level:
+            source_types = {row.target_type for row in matched_rows}
+            source = "角色权限" if "role" in source_types else "部门权限"
+        else:
+            readonly_source = _readonly_access_source(kb, target_user)
+            if readonly_source:
+                source_code, _ = readonly_source
+                source = {
+                    "admin": "管理员只读权限",
+                    "data_scope": "数据权限",
+                    "team": "团队只读权限",
+                }.get(source_code, source_code)
+                inherited_level = "viewer"
+
+        requested_level = item.get("access_level") or "viewer"
+        already_sufficient = inherited_level == "editor" or (
+            inherited_level == "viewer" and requested_level == "viewer"
+        )
+        if already_sufficient:
+            conflicts.append((target_name, f"已有{source}"))
+
+    if not conflicts:
+        return ""
+    details = "；".join(f"{name}（{reason}）" for name, reason in conflicts)
+    return f"以下用户已经拥有相同或更高的知识库权限，无需重复分享：{details}"
+
+
 def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict], normal_role_sync: dict | None = None):
     if not _can_manage_dataset_acl(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能分享"
+    validation_error = _validate_dataset_acl_recipients(dataset_id, items or [])
+    if validation_error:
+        return False, validation_error
     ok, user = UserService.get_by_id(tenant_id)
     source_exists, _ = KnowledgebaseService.get_by_id(dataset_id)
     precheck = None
@@ -978,6 +1327,8 @@ def run_index(dataset_id: str, tenant_id: str, index_type: str):
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
         return False, "Invalid Dataset ID"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能执行索引任务"
 
     task_type = _INDEX_TYPE_TO_TASK_TYPE[index_type]
     task_id_field = _INDEX_TYPE_TO_TASK_ID_FIELD[index_type]
@@ -1151,6 +1502,8 @@ async def update_auto_metadata(dataset_id: str, tenant_id: str, cfg: dict):
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok or not KnowledgebaseService.editable(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能修改配置"
 
     parser_cfg = kb.parser_config or {}
     parser_cfg["metadata"] = cfg.get("metadata")
@@ -1180,6 +1533,8 @@ def delete_tags(dataset_id: str, tenant_id: str, tags: list[str]):
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
         return False, "Invalid Dataset ID"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能修改标签"
 
     from rag.nlp import search
 
@@ -1302,6 +1657,8 @@ def delete_index(dataset_id: str, tenant_id: str, index_type: str, wipe: bool = 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
         return False, "Invalid Dataset ID"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能删除索引任务"
 
     task_id_field = _INDEX_TYPE_TO_TASK_ID_FIELD[index_type]
     task_finish_at_field = f"{task_id_field.replace('_task_id', '_task_finish_at')}"
@@ -1353,6 +1710,8 @@ def run_embedding(dataset_id: str, tenant_id: str):
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
         return False, "Invalid Dataset ID"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能解析文档"
 
     documents, _ = DocumentService.get_by_kb_id(
         kb_id=dataset_id,
@@ -1365,6 +1724,11 @@ def run_embedding(dataset_id: str, tenant_id: str):
         types=[],
         suffix=[],
     )
+    documents = [
+        document
+        for document in documents
+        if document.get("approval_status", "approved") == "approved"
+    ]
     if not documents:
         return False, f"No documents in Dataset {dataset_id}"
 
@@ -1395,6 +1759,8 @@ def rename_tag(dataset_id: str, tenant_id: str, from_tag: str, to_tag: str):
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
         return False, "Invalid Dataset ID"
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "知识库尚未审批通过，不能修改标签"
 
     from rag.nlp import search
 
@@ -1441,6 +1807,8 @@ async def search(dataset_id: str, tenant_id: str, req: dict):
     if not KnowledgebaseService.accessible(dataset_id, tenant_id):
         logging.warning("search access denied: dataset=%s tenant=%s", dataset_id, tenant_id)
         return False, "Only owner of dataset authorized for this operation."
+    if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id):
+        return False, "DATASET_APPROVAL_PENDING"
 
     e, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not e:
@@ -1782,6 +2150,13 @@ async def search_datasets(tenant_id: str, req: dict):
     from rag.prompts.generator import cross_languages, keyword_extraction
 
     requested_kb_ids = list(dict.fromkeys(req.get("dataset_ids", [])))
+    unapproved_kb_ids = [
+        dataset_id for dataset_id in requested_kb_ids
+        if not KnowledgebaseApprovalService.dataset_is_approved(dataset_id)
+    ]
+    if unapproved_kb_ids:
+        logging.info("search_datasets contains unapproved datasets: datasets=%s tenant=%s", unapproved_kb_ids, tenant_id)
+        return False, "DATASET_APPROVAL_PENDING"
     kb_ids, filtered_kb_ids = _resolve_accessible_dataset_ids(requested_kb_ids, tenant_id)
     page = int(req.get("page", 1))
     size = int(req.get("size", 30))

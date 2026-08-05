@@ -318,7 +318,11 @@ async def retrieval_test(tenant_id):
                 doc_ids = ["-999"]
         else:
             doc_ids = None
-    allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(kb_ids, tenant_id)
+    allowed_doc_ids = KnowledgebaseService.get_allowed_document_ids_for_kbs(
+        kb_ids,
+        tenant_id,
+        approved_only=True,
+    )
     doc_ids = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, doc_ids)
     similarity_threshold = float(req.get("similarity_threshold", 0.2))
     vector_similarity_weight = float(req.get("vector_similarity_weight", 0.3))

@@ -239,6 +239,32 @@ class KnowledgebaseAclService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def get_effective_share_description(cls, kb_id: str, user_id: str) -> str:
+        subject = cls.get_subject_for_user_id(user_id)
+        subject_filter = cls._subject_filter(subject)
+        if subject_filter is None:
+            return ""
+        rows = list(
+            cls.model.select().where(
+                (cls.model.kb_id == kb_id)
+                & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
+                & subject_filter
+            ).order_by(cls.model.create_time.asc())
+        )
+        rows.sort(
+            key=lambda row: 0
+            if _clean_text(getattr(row, "target_type", "")).lower() == ACL_TARGET_USER
+            and _clean_text(getattr(row, "target_id", "")) in subject.user_ids
+            else 1
+        )
+        for row in rows:
+            description = _clean_text(getattr(row, "share_description", ""))
+            if description:
+                return description
+        return ""
+
+    @classmethod
+    @DB.connection_context()
     def list_by_kb_id(cls, kb_id: str) -> list[dict[str, Any]]:
         rows = cls.model.select().where(cls.model.kb_id == kb_id).order_by(cls.model.create_time.asc())
         row_list = list(rows)
@@ -346,6 +372,9 @@ class KnowledgebaseAclService(CommonService):
             "target_name": _clean_text(item.get("target_name") or item.get("targetName") or item.get("label"))[:128] or None,
             "include_children": _to_bool(item.get("include_children", item.get("includeChildren"))) if target_type == ACL_TARGET_DEPT else False,
             "access_level": access_level,
+            "share_description": _clean_text(
+                item.get("share_description") or item.get("shareDescription")
+            )[:500],
             "created_by": created_by,
         }
 
@@ -354,8 +383,19 @@ class KnowledgebaseAclService(CommonService):
     def replace_by_kb_id(cls, kb_id: str, items: list[dict[str, Any]], created_by: str) -> list[dict[str, Any]]:
         normalized = []
         document_scopes = []
+        seen_targets: set[tuple[str, str, bool]] = set()
         for item in items or []:
             normalized_item = cls.normalize_item(item, kb_id=kb_id, created_by=created_by)
+            target_key = (
+                normalized_item["target_type"],
+                normalized_item["target_id"],
+                bool(normalized_item["include_children"]),
+            )
+            if target_key in seen_targets:
+                raise ValueError(
+                    f"分享对象重复：{normalized_item['target_name'] or normalized_item['target_id']}"
+                )
+            seen_targets.add(target_key)
             normalized.append(normalized_item)
             document_ids = cls.normalize_document_ids(item) if normalized_item["access_level"] == ACL_ACCESS_VIEWER else []
             for document_id in document_ids:

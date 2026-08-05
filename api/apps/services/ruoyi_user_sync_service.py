@@ -3,13 +3,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Mapping
 
+from peewee import IntegrityError
+
 from api.db import FileType, UserTenantRole
+from api.db.db_models import DB
 from api.db.services.file_service import FileService
 from api.db.services.user_service import TenantService, UserService, UserTenantService
 from common import settings
 from common.constants import StatusEnum
 from common.misc_utils import get_uuid
-from common.time_utils import datetime_format
+from common.time_utils import current_timestamp, datetime_format
 from common.user_identity import build_internal_email, normalize_id_card
 
 
@@ -29,6 +32,7 @@ class RuoyiUserProfile:
     email: str = ""
     roles: list[str] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
+    role_data_scopes: list[dict[str, Any]] = field(default_factory=list)
     dept_ancestors: list[str] = field(default_factory=list)
     permission_dept_id: str = ""
     permission_dept_name: str = ""
@@ -57,6 +61,28 @@ def _split_list_or_empty(value: Any) -> list[str]:
     return _list_or_empty(value)
 
 
+def _role_data_scopes_or_empty(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    result = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        data_scope = _str_or_empty(_get_first(item, "dataScope", "data_scope"))
+        if data_scope not in {"1", "2", "3", "4", "5"}:
+            continue
+        result.append(
+            {
+                "role_id": _str_or_empty(_get_first(item, "roleId", "role_id")),
+                "role_key": _str_or_empty(_get_first(item, "roleKey", "role_key")),
+                "data_scope": data_scope,
+                "status": _str_or_empty(item.get("status")),
+                "department_ids": _split_list_or_empty(_get_first(item, "deptIds", "dept_ids", "department_ids")),
+            }
+        )
+    return result
+
+
 def _get_first(mapping: Mapping[str, Any], *keys: str) -> Any:
     for key in keys:
         if key in mapping:
@@ -79,6 +105,7 @@ def extract_ruoyi_user_profile(payload: Mapping[str, Any]) -> RuoyiUserProfile:
     container, sys_user = _extract_container(payload)
     roles = payload.get("roles") or container.get("roles")
     permissions = payload.get("permissions") or container.get("permissions")
+    role_data_scopes = payload.get("roleDataScopes") or container.get("roleDataScopes")
     dept = sys_user.get("dept") if isinstance(sys_user.get("dept"), Mapping) else {}
     ancestors = _get_first(sys_user, "ancestors", "deptAncestors", "dept_ancestors")
     if ancestors is None:
@@ -106,6 +133,7 @@ def extract_ruoyi_user_profile(payload: Mapping[str, Any]) -> RuoyiUserProfile:
         email=_str_or_empty(_get_first(sys_user, "email")),
         roles=_list_or_empty(roles),
         permissions=_list_or_empty(permissions),
+        role_data_scopes=_role_data_scopes_or_empty(role_data_scopes),
         dept_ancestors=_split_list_or_empty(ancestors),
         permission_dept_id=_str_or_empty(_get_first(sys_user, "permissionDeptId", "permission_dept_id")),
         permission_dept_name=_str_or_empty(_get_first(sys_user, "permissionDeptName", "permission_dept_name")),
@@ -134,10 +162,33 @@ def _build_update_dict(user, profile: RuoyiUserProfile) -> dict[str, Any]:
         "phone": profile.phone,
         "ruoyi_roles": profile.roles,
         "ruoyi_permissions": profile.permissions,
+        "ruoyi_role_data_scopes": profile.role_data_scopes,
         "ruoyi_dept_ancestors": profile.dept_ancestors,
         "login_channel": "ruoyi",
     }
     return {key: value for key, value in desired.items() if getattr(user, key, None) != value}
+
+
+def _find_existing_user(user_service, profile: RuoyiUserProfile):
+    user_by_ruoyi_id = _find_one(
+        user_service.query(ruoyi_user_id=profile.ruoyi_user_id, status=StatusEnum.VALID.value)
+    )
+    user_by_id_card = _find_one(user_service.query_user_by_id_card(profile.id_card))
+
+    if user_by_ruoyi_id and user_by_id_card and user_by_ruoyi_id.id != user_by_id_card.id:
+        raise RuoyiIdentityConflictError(
+            f"RuoYi user_id {profile.ruoyi_user_id} and idCard {profile.id_card} map to different RAGFlow users"
+        )
+    return user_by_ruoyi_id or user_by_id_card
+
+
+def _update_existing_user(user_service, user, profile: RuoyiUserProfile):
+    update_dict = _build_update_dict(user, profile)
+    if update_dict:
+        user_service.update_by_id(user.id, update_dict)
+        for key, value in update_dict.items():
+            setattr(user, key, value)
+    return user
 
 
 def sync_ruoyi_user_info(
@@ -149,27 +200,40 @@ def sync_ruoyi_user_info(
     """Bind a RuoYi identity to the correct local RAGFlow shadow user."""
 
     profile = extract_ruoyi_user_profile(payload)
-    user_by_ruoyi_id = _find_one(
-        user_service.query(ruoyi_user_id=profile.ruoyi_user_id, status=StatusEnum.VALID.value)
-    )
-    user_by_id_card = _find_one(user_service.query_user_by_id_card(profile.id_card))
-
-    if user_by_ruoyi_id and user_by_id_card and user_by_ruoyi_id.id != user_by_id_card.id:
-        raise RuoyiIdentityConflictError(
-            f"RuoYi user_id {profile.ruoyi_user_id} and idCard {profile.id_card} map to different RAGFlow users"
-        )
-
-    user = user_by_ruoyi_id or user_by_id_card
+    user = _find_existing_user(user_service, profile)
     if user:
-        update_dict = _build_update_dict(user, profile)
-        if update_dict:
-            user_service.update_by_id(user.id, update_dict)
-            for key, value in update_dict.items():
-                setattr(user, key, value)
-        return user
+        return _update_existing_user(user_service, user, profile)
 
     creator = create_user_func or provision_ruoyi_shadow_user
-    return creator(profile)
+    try:
+        return creator(profile)
+    except IntegrityError:
+        # Another request may have provisioned the same identity after our
+        # initial lookup. Re-read both unique keys and reuse that user.
+        user = _find_existing_user(user_service, profile)
+        if not user:
+            raise
+        logging.info(
+            "Recovered concurrent RuoYi shadow user provisioning: ruoyi_user_id=%s",
+            profile.ruoyi_user_id,
+        )
+        return _update_existing_user(user_service, user, profile)
+
+
+def _insert_shadow_record(service, values: Mapping[str, Any]):
+    record = dict(values)
+    record.setdefault("id", get_uuid())
+    timestamp = current_timestamp()
+    current_date = datetime_format(datetime.now())
+    record.update(
+        {
+            "create_time": timestamp,
+            "create_date": current_date,
+            "update_time": timestamp,
+            "update_date": current_date,
+        }
+    )
+    return service.model.create(**record)
 
 
 def provision_ruoyi_shadow_user(profile: RuoyiUserProfile):
@@ -190,6 +254,7 @@ def provision_ruoyi_shadow_user(profile: RuoyiUserProfile):
         "ruoyi_user_id": profile.ruoyi_user_id,
         "ruoyi_roles": profile.roles,
         "ruoyi_permissions": profile.permissions,
+        "ruoyi_role_data_scopes": profile.role_data_scopes,
         "ruoyi_dept_ancestors": profile.dept_ancestors,
         "login_channel": "ruoyi",
         "last_login_time": datetime_format(datetime.now()),
@@ -224,19 +289,25 @@ def provision_ruoyi_shadow_user(profile: RuoyiUserProfile):
     }
 
     try:
-        if not UserService.save(**user):
-            raise RuntimeError(f"Failed to create RAGFlow shadow user for RuoYi user {profile.ruoyi_user_id}")
-        TenantService.insert(**tenant)
-        UserTenantService.insert(**usr_tenant)
-        FileService.insert(file)
+        with DB.atomic():
+            _insert_shadow_record(UserService, user)
+            _insert_shadow_record(TenantService, tenant)
+            _insert_shadow_record(UserTenantService, usr_tenant)
+            _insert_shadow_record(FileService, file)
+    except IntegrityError:
+        logging.info(
+            "RuoYi shadow user already exists during provisioning: ruoyi_user_id=%s",
+            profile.ruoyi_user_id,
+        )
+        raise
     except Exception:
         logging.exception("Failed to provision RuoYi shadow user: ruoyi_user_id=%s", profile.ruoyi_user_id)
         rollback_ruoyi_shadow_user(user_id)
         raise
 
-    users = UserService.query(email=email)
+    users = UserService.query(id=user_id)
     if not users:
-        raise RuntimeError(f"Created RAGFlow shadow user cannot be loaded: {email}")
+        raise RuntimeError(f"Created RAGFlow shadow user cannot be loaded: {user_id}")
     return users[0]
 
 

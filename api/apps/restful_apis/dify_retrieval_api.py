@@ -269,7 +269,11 @@ async def retrieval(tenant_id):
             doc_ids.extend(meta_filter(metas, convert_conditions(metadata_condition), metadata_condition.get("logic", "and")))
         if not doc_ids and metadata_condition:
             doc_ids = ["-999"]
-        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(kb_id, tenant_id)
+        allowed_doc_ids = KnowledgebaseService.get_allowed_document_ids_for_kbs(
+            [kb_id],
+            tenant_id,
+            approved_only=True,
+        )
         doc_ids = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, doc_ids)
         ranks = await settings.retriever.retrieval(
             question,

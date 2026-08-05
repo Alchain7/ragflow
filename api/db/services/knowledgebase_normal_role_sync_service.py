@@ -26,6 +26,7 @@ from api.db.db_models import DB, Document, Knowledgebase, KnowledgebaseNormalRol
 from api.db.services.common_service import CommonService
 from api.db.services.document_service import DocumentService
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_department_scope_service import KNOWLEDGE_DEPT_READ_PERMISSION
 from api.db.services.user_service import UserService
 from common import settings
 from common.constants import LLMType, StatusEnum, TaskStatus
@@ -66,7 +67,16 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
     @staticmethod
     def _is_normal_role_user(user) -> bool:
         roles = {str(role).lower() for role in (getattr(user, "ruoyi_roles", None) or [])}
-        return not getattr(user, "is_superuser", False) and not (roles & _PRIVILEGED_ROLE_KEYS)
+        permissions = {
+            str(permission).strip()
+            for permission in (getattr(user, "ruoyi_permissions", None) or [])
+            if str(permission).strip()
+        }
+        return (
+            not getattr(user, "is_superuser", False)
+            and not (roles & _PRIVILEGED_ROLE_KEYS)
+            and KNOWLEDGE_DEPT_READ_PERMISSION not in permissions
+        )
 
     @staticmethod
     def _matches_dept_target(user, target_id: str, include_children: bool) -> bool:

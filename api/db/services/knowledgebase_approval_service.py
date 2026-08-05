@@ -1,0 +1,698 @@
+#
+#  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+"""Knowledgebase approval policy, scope matching, and decision persistence."""
+
+from datetime import datetime
+
+from api.db.db_models import (
+    DB,
+    Document,
+    Knowledgebase,
+    KnowledgebaseApprovalRequest,
+    KnowledgebaseApprovalReviewer,
+    KnowledgebaseApprovalScope,
+    User,
+)
+from api.db.services.common_service import CommonService
+from common.misc_utils import get_uuid
+from common.constants import TaskStatus
+from common.time_utils import datetime_format
+
+
+APPROVAL_MANAGE_PERMISSION = "ragflow:knowledge:approval:manage"
+APPROVAL_REVIEW_PERMISSION = "ragflow:knowledge:approval:review"
+RESOURCE_DATASET = "dataset"
+RESOURCE_DOCUMENT = "document"
+PENDING = "pending"
+APPROVED = "approved"
+REJECTED = "rejected"
+WITHDRAWN = "withdrawn"
+
+
+def _list_department_ids(
+    department_id: str,
+    include_children: bool,
+    token: str | None = None,
+) -> list[str]:
+    """Load the RuoYi directory lazily to avoid API registration cycles."""
+    from api.apps.services.ruoyi_directory_service import list_department_ids
+
+    return list_department_ids(
+        department_id,
+        include_children=include_children,
+        token=token,
+    )
+
+
+class KnowledgebaseApprovalReviewerService(CommonService):
+    model = KnowledgebaseApprovalReviewer
+
+
+class KnowledgebaseApprovalScopeService(CommonService):
+    model = KnowledgebaseApprovalScope
+
+
+class KnowledgebaseApprovalRequestService(CommonService):
+    model = KnowledgebaseApprovalRequest
+
+
+class KnowledgebaseApprovalService:
+    """Keeps approval policy separate from dataset sharing and parser state."""
+
+    @staticmethod
+    def has_config_permission(user) -> bool:
+        permissions = set(getattr(user, "ruoyi_permissions", None) or [])
+        return "*:*:*" in permissions or APPROVAL_MANAGE_PERMISSION in permissions
+
+    @staticmethod
+    def has_review_permission(user) -> bool:
+        permissions = set(getattr(user, "ruoyi_permissions", None) or [])
+        return (
+            APPROVAL_REVIEW_PERMISSION in permissions
+            or KnowledgebaseApprovalService.has_config_permission(user)
+            or KnowledgebaseApprovalService._reviewer_for_user(user) is not None
+        )
+
+    @staticmethod
+    def _reviewer_for_user(user):
+        ruoyi_user_id = str(getattr(user, "ruoyi_user_id", "") or "")
+        if not ruoyi_user_id:
+            return None
+        reviewer = KnowledgebaseApprovalReviewer.get_or_none(
+            (KnowledgebaseApprovalReviewer.reviewer_ruoyi_user_id == ruoyi_user_id)
+            & (KnowledgebaseApprovalReviewer.enabled == True)  # noqa: E712
+        )
+        if reviewer and reviewer.reviewer_user_id != getattr(user, "id", None):
+            KnowledgebaseApprovalReviewerService.update_by_id(reviewer.id, {"reviewer_user_id": user.id})
+            reviewer.reviewer_user_id = user.id
+        return reviewer
+
+    @staticmethod
+    def _department_matches_scope(reviewer, department_id: str, token: str | None = None) -> bool:
+        if not department_id:
+            return False
+        scopes = list(
+            KnowledgebaseApprovalScope.select().where(
+                KnowledgebaseApprovalScope.reviewer_id == reviewer.id
+            )
+        )
+        if not bool(getattr(reviewer, "explicit_scopes", False)):
+            ok, reviewer_user = UserService.get_by_id(reviewer.reviewer_user_id) if reviewer.reviewer_user_id else (False, None)
+            if not ok or not reviewer_user:
+                reviewer_user = User.get_or_none(
+                    User.ruoyi_user_id == reviewer.reviewer_ruoyi_user_id
+                )
+            if reviewer_user and reviewer_user.org_code == department_id:
+                return True
+
+        for scope in scopes:
+            valid_departments = _list_department_ids(
+                scope.department_id,
+                include_children=bool(scope.include_children),
+                token=token,
+            )
+            if department_id in valid_departments:
+                return True
+        return False
+
+    @staticmethod
+    def can_review_department(user, department_id: str, token: str | None = None) -> bool:
+        reviewer = KnowledgebaseApprovalService._reviewer_for_user(user)
+        if not reviewer:
+            return False
+        return KnowledgebaseApprovalService._department_matches_scope(reviewer, str(department_id or ""), token)
+
+    @staticmethod
+    def has_reviewer_for_department(department_id: str, token: str | None = None) -> bool:
+        return bool(
+            KnowledgebaseApprovalService.list_reviewers_for_department(
+                department_id,
+                token,
+            )
+        )
+
+    @staticmethod
+    def list_reviewers_for_department(
+        department_id: str,
+        token: str | None = None,
+    ) -> list[dict]:
+        if not department_id:
+            return []
+        results = []
+        seen = set()
+        reviewers = KnowledgebaseApprovalReviewer.select().where(
+            KnowledgebaseApprovalReviewer.enabled == True  # noqa: E712
+        )
+        for reviewer in reviewers:
+            if not KnowledgebaseApprovalService._department_matches_scope(
+                reviewer,
+                str(department_id),
+                token,
+            ):
+                continue
+            target_id = str(
+                reviewer.reviewer_ruoyi_user_id
+                or reviewer.reviewer_user_id
+                or reviewer.id
+            )
+            if target_id in seen:
+                continue
+            seen.add(target_id)
+            user = (
+                User.get_or_none(User.id == reviewer.reviewer_user_id)
+                if reviewer.reviewer_user_id
+                else None
+            )
+            if not user:
+                user = User.get_or_none(
+                    User.ruoyi_user_id == reviewer.reviewer_ruoyi_user_id
+                )
+            results.append(
+                {
+                    "id": reviewer.id,
+                    "user_id": reviewer.reviewer_user_id,
+                    "ruoyi_user_id": reviewer.reviewer_ruoyi_user_id,
+                    "name": reviewer.reviewer_name
+                    or getattr(user, "name", "")
+                    or getattr(user, "nickname", "")
+                    or target_id,
+                }
+            )
+        return results
+
+    @staticmethod
+    def _resource_info(resource_type: str, resource_id: str):
+        if resource_type == RESOURCE_DATASET:
+            ok, resource = KnowledgebaseService.get_by_id(resource_id)
+            if not ok:
+                return None, None
+            return resource, resource.id
+        if resource_type == RESOURCE_DOCUMENT:
+            ok, resource = DocumentService.get_by_id(resource_id)
+            if not ok:
+                return None, None
+            return resource, resource.kb_id
+        raise ValueError("resource_type must be dataset or document")
+
+    @staticmethod
+    @DB.connection_context()
+    def submit(resource_type: str, resource_id: str, submitter, token: str | None = None):
+        resource, kb_id = KnowledgebaseApprovalService._resource_info(resource_type, resource_id)
+        if not resource:
+            raise ValueError("Approval resource was not found")
+        department_id = str(getattr(resource, "department_id", "") or getattr(submitter, "org_code", "") or "")
+        department_name = str(getattr(resource, "department_name", "") or getattr(submitter, "org_name", "") or "")
+        if not KnowledgebaseApprovalService.has_reviewer_for_department(department_id, token):
+            raise ValueError("当前部门未配置知识库审批人，无法提交审批")
+
+        latest = (
+            KnowledgebaseApprovalRequest.select()
+            .where(
+                (KnowledgebaseApprovalRequest.resource_type == resource_type)
+                & (KnowledgebaseApprovalRequest.resource_id == resource_id)
+            )
+            .order_by(KnowledgebaseApprovalRequest.submission_no.desc())
+            .first()
+        )
+        request_id = get_uuid()
+        KnowledgebaseApprovalRequestService.insert(
+            id=request_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            kb_id=kb_id,
+            tenant_id=getattr(resource, "tenant_id", "") or getattr(submitter, "id", ""),
+            submitter_user_id=getattr(submitter, "id", ""),
+            submitter_ruoyi_user_id=getattr(submitter, "ruoyi_user_id", ""),
+            submitter_name=getattr(submitter, "name", "") or getattr(submitter, "nickname", ""),
+            department_id=department_id,
+            department_name=department_name,
+            status=PENDING,
+            submission_no=(latest.submission_no + 1) if latest else 1,
+        )
+        request = KnowledgebaseApprovalRequest.get_by_id(request_id)
+        update = {"approval_status": PENDING, "approval_request_id": request.id}
+        if resource_type == RESOURCE_DATASET:
+            KnowledgebaseService.update_by_id(resource_id, update)
+        else:
+            DocumentService.update_by_id(resource_id, update)
+        return request
+
+    @staticmethod
+    @DB.connection_context()
+    def submit_dataset(dataset_id: str, submitter, token: str | None = None):
+        return KnowledgebaseApprovalService.submit(RESOURCE_DATASET, dataset_id, submitter, token)
+
+    @staticmethod
+    @DB.connection_context()
+    def submit_document(document_id: str, submitter, token: str | None = None):
+        return KnowledgebaseApprovalService.submit(RESOURCE_DOCUMENT, document_id, submitter, token)
+
+    @staticmethod
+    def dataset_is_approved(dataset_id: str) -> bool:
+        kb = Knowledgebase.get_or_none(Knowledgebase.id == dataset_id)
+        return bool(kb and kb.approval_status == APPROVED)
+
+    @staticmethod
+    def document_is_approved(document_id: str) -> bool:
+        document = Document.get_or_none(Document.id == document_id)
+        return bool(document and document.approval_status == APPROVED)
+
+    @staticmethod
+    def can_read_document(user, document_id: str, token: str | None = None) -> bool:
+        ok, document = DocumentService.get_by_id(document_id)
+        if not ok:
+            return False
+        if document.created_by == getattr(user, "id", None):
+            return True
+        request = (
+            KnowledgebaseApprovalRequest.select()
+            .where(
+                (KnowledgebaseApprovalRequest.resource_type == RESOURCE_DOCUMENT)
+                & (KnowledgebaseApprovalRequest.resource_id == document_id)
+            )
+            .order_by(KnowledgebaseApprovalRequest.submission_no.desc())
+            .first()
+        )
+        return bool(request and KnowledgebaseApprovalService.can_review_department(user, request.department_id, token))
+
+    @staticmethod
+    def can_read_dataset(user, dataset_id: str, token: str | None = None) -> bool:
+        """Allow reviewers to open a dataset only for their scoped approval files."""
+        dataset = Knowledgebase.get_or_none(Knowledgebase.id == dataset_id)
+        if not dataset:
+            return False
+        request = (
+            KnowledgebaseApprovalRequest.select()
+            .where(
+                (KnowledgebaseApprovalRequest.resource_type == RESOURCE_DATASET)
+                & (KnowledgebaseApprovalRequest.resource_id == dataset_id)
+            )
+            .order_by(KnowledgebaseApprovalRequest.submission_no.desc())
+            .first()
+        )
+        if request and KnowledgebaseApprovalService.can_review_department(
+            user, request.department_id, token
+        ):
+            return True
+        return any(
+            KnowledgebaseApprovalService.can_read_document(user, document.id, token)
+            for document in Document.select(Document.id).where(Document.kb_id == dataset_id)
+        )
+
+    @staticmethod
+    def _filter_request_query(
+        query,
+        status: str | None = None,
+        resource_type: str | None = None,
+        keyword: str | None = None,
+        department_id: str | None = None,
+        include_children: bool = False,
+        created_from: int | None = None,
+        created_to: int | None = None,
+        token: str | None = None,
+    ):
+        if status:
+            query = query.where(KnowledgebaseApprovalRequest.status == status)
+        if resource_type:
+            query = query.where(KnowledgebaseApprovalRequest.resource_type == resource_type)
+        if department_id:
+            department_ids = _list_department_ids(
+                department_id,
+                include_children=include_children,
+                token=token,
+            )
+            query = query.where(KnowledgebaseApprovalRequest.department_id.in_(department_ids or [department_id]))
+        if created_from is not None:
+            query = query.where(KnowledgebaseApprovalRequest.create_time >= created_from)
+        if created_to is not None:
+            query = query.where(KnowledgebaseApprovalRequest.create_time <= created_to)
+        keyword = str(keyword or "").strip()
+        if keyword:
+            dataset_ids = Knowledgebase.select(Knowledgebase.id).where(Knowledgebase.name.contains(keyword))
+            document_ids = Document.select(Document.id).where(Document.name.contains(keyword))
+            query = query.where(
+                KnowledgebaseApprovalRequest.submitter_name.contains(keyword)
+                | KnowledgebaseApprovalRequest.department_name.contains(keyword)
+                | (
+                    (KnowledgebaseApprovalRequest.resource_type == RESOURCE_DATASET)
+                    & KnowledgebaseApprovalRequest.resource_id.in_(dataset_ids)
+                )
+                | (
+                    (KnowledgebaseApprovalRequest.resource_type == RESOURCE_DOCUMENT)
+                    & KnowledgebaseApprovalRequest.resource_id.in_(document_ids)
+                )
+            )
+        return query
+
+    @staticmethod
+    def list_requests(
+        user,
+        status: str | None = None,
+        resource_type: str | None = None,
+        page: int = 1,
+        page_size: int = 30,
+        token: str | None = None,
+        reviewed_by_me: bool = False,
+        keyword: str | None = None,
+        department_id: str | None = None,
+        include_children: bool = False,
+        created_from: int | None = None,
+        created_to: int | None = None,
+    ):
+        if not KnowledgebaseApprovalService.has_review_permission(user):
+            return [], 0
+        query = KnowledgebaseApprovalService._filter_request_query(
+            KnowledgebaseApprovalRequest.select(),
+            status=status,
+            resource_type=resource_type,
+            keyword=keyword,
+            department_id=department_id,
+            include_children=include_children,
+            created_from=created_from,
+            created_to=created_to,
+            token=token,
+        )
+        if reviewed_by_me:
+            user_id = str(getattr(user, "id", "") or "")
+            ruoyi_user_id = str(getattr(user, "ruoyi_user_id", "") or "")
+            if not user_id and not ruoyi_user_id:
+                return [], 0
+            reviewer_filter = None
+            if user_id:
+                reviewer_filter = KnowledgebaseApprovalRequest.reviewer_user_id == user_id
+            if ruoyi_user_id and reviewer_filter is not None:
+                reviewer_filter |= KnowledgebaseApprovalRequest.reviewer_ruoyi_user_id == ruoyi_user_id
+            elif ruoyi_user_id:
+                reviewer_filter = KnowledgebaseApprovalRequest.reviewer_ruoyi_user_id == ruoyi_user_id
+            query = query.where(reviewer_filter)
+            allowed = list(query.order_by(KnowledgebaseApprovalRequest.create_time.desc()))
+        else:
+            allowed = [
+                approval_request
+                for approval_request in query.order_by(KnowledgebaseApprovalRequest.create_time.desc())
+                if KnowledgebaseApprovalService.can_review_department(
+                    user, approval_request.department_id, token
+                )
+            ]
+        total = len(allowed)
+        begin = max(0, (max(page, 1) - 1) * max(page_size, 1))
+        return allowed[begin:begin + page_size], total
+
+    @staticmethod
+    def list_submitted_requests(
+        user,
+        status: str | None = None,
+        resource_type: str | None = None,
+        page: int = 1,
+        page_size: int = 30,
+        keyword: str | None = None,
+        department_id: str | None = None,
+        include_children: bool = False,
+        created_from: int | None = None,
+        created_to: int | None = None,
+        token: str | None = None,
+    ):
+        query = KnowledgebaseApprovalService._filter_request_query(
+            KnowledgebaseApprovalRequest.select().where(
+                KnowledgebaseApprovalRequest.submitter_user_id == getattr(user, "id", "")
+            ),
+            status=status,
+            resource_type=resource_type,
+            keyword=keyword,
+            department_id=department_id,
+            include_children=include_children,
+            created_from=created_from,
+            created_to=created_to,
+            token=token,
+        )
+        total = query.count()
+        requests = list(
+            query.order_by(KnowledgebaseApprovalRequest.create_time.desc()).paginate(
+                max(page, 1), max(page_size, 1)
+            )
+        )
+        return requests, total
+
+    @staticmethod
+    def request_to_dict(request):
+        resource_name = ""
+        if request.resource_type == RESOURCE_DATASET:
+            resource = Knowledgebase.get_or_none(Knowledgebase.id == request.resource_id)
+        else:
+            resource = Document.get_or_none(Document.id == request.resource_id)
+        if resource:
+            resource_name = resource.name or ""
+        return {
+            "id": request.id,
+            "resource_type": request.resource_type,
+            "resource_id": request.resource_id,
+            "resource_name": resource_name,
+            "kb_id": request.kb_id,
+            "tenant_id": request.tenant_id,
+            "submitter_user_id": request.submitter_user_id,
+            "submitter_ruoyi_user_id": request.submitter_ruoyi_user_id,
+            "submitter_name": request.submitter_name,
+            "department_id": request.department_id,
+            "department_name": request.department_name,
+            "status": request.status,
+            "reason": request.reason,
+            "reviewer_user_id": request.reviewer_user_id,
+            "reviewer_ruoyi_user_id": request.reviewer_ruoyi_user_id,
+            "reviewer_name": request.reviewer_name,
+            "reviewed_at": request.reviewed_at,
+            "submission_no": request.submission_no,
+            "create_time": request.create_time,
+            "update_time": request.update_time,
+        }
+
+    @staticmethod
+    @DB.connection_context()
+    def decide(request_id: str, user, approved: bool, reason: str = "", token: str | None = None):
+        request = KnowledgebaseApprovalRequest.get_or_none(KnowledgebaseApprovalRequest.id == request_id)
+        if not request:
+            raise ValueError("Approval request was not found")
+        if request.status != PENDING:
+            raise ValueError("Approval request has already been processed")
+        if not KnowledgebaseApprovalService.can_review_department(user, request.department_id, token):
+            raise PermissionError("You do not have permission to review this request")
+        if not approved and not str(reason or "").strip():
+            raise ValueError("驳回审批时必须填写原因")
+
+        status = APPROVED if approved else REJECTED
+        update = {
+            "status": status,
+            "reason": str(reason or "").strip() or None,
+            "reviewer_user_id": getattr(user, "id", ""),
+            "reviewer_ruoyi_user_id": getattr(user, "ruoyi_user_id", ""),
+            "reviewer_name": getattr(user, "name", "") or getattr(user, "nickname", ""),
+            "reviewed_at": datetime_format(datetime.now()),
+        }
+        KnowledgebaseApprovalRequestService.update_by_id(request_id, update)
+        resource_update = {"approval_status": status, "approval_request_id": request_id}
+        if request.resource_type == RESOURCE_DATASET:
+            KnowledgebaseService.update_by_id(request.resource_id, resource_update)
+        else:
+            DocumentService.update_by_id(request.resource_id, resource_update)
+        if approved:
+            KnowledgebaseApprovalService._enqueue_approved_documents(request.resource_type, request.resource_id)
+        ok, result = KnowledgebaseApprovalRequestService.get_by_id(request_id)
+        return result if ok else request
+
+    @staticmethod
+    def _enqueue_approved_documents(resource_type: str, resource_id: str) -> None:
+        """Queue approved documents only after their parent knowledgebase is usable."""
+        if resource_type == RESOURCE_DATASET:
+            kb_id = resource_id
+        else:
+            ok, document = DocumentService.get_by_id(resource_id)
+            if not ok:
+                return
+            kb_id = document.kb_id
+
+        ok, kb = KnowledgebaseService.get_by_id(kb_id)
+        if not ok or kb.approval_status != APPROVED:
+            return
+
+        documents = Document.select().where(
+            (Document.kb_id == kb_id)
+            & (Document.approval_status == APPROVED)
+            & (Document.run == str(TaskStatus.UNSTART.value))
+        )
+        table_count_map = {}
+        for document in documents:
+            try:
+                DocumentService.update_by_id(
+                    document.id,
+                    {"run": str(TaskStatus.RUNNING.value), "progress": 0, "progress_msg": ""},
+                )
+                payload = document.to_dict()
+                payload["run"] = str(TaskStatus.RUNNING.value)
+                DocumentService.run(kb.tenant_id, payload, table_count_map)
+            except Exception:
+                DocumentService.update_by_id(
+                    document.id,
+                    {"run": str(TaskStatus.UNSTART.value), "progress": 0},
+                )
+
+    @staticmethod
+    @DB.connection_context()
+    def withdraw(request_id: str, user):
+        request = KnowledgebaseApprovalRequest.get_or_none(KnowledgebaseApprovalRequest.id == request_id)
+        if not request:
+            raise ValueError("Approval request was not found")
+        if request.status != PENDING:
+            raise ValueError("Only pending approval requests can be withdrawn")
+        if request.submitter_user_id != getattr(user, "id", None):
+            raise PermissionError("Only the submitter can withdraw this request")
+        KnowledgebaseApprovalRequestService.update_by_id(request_id, {"status": WITHDRAWN})
+        update = {"approval_status": WITHDRAWN}
+        if request.resource_type == RESOURCE_DATASET:
+            KnowledgebaseService.update_by_id(request.resource_id, update)
+        else:
+            DocumentService.update_by_id(request.resource_id, update)
+
+    @staticmethod
+    @DB.connection_context()
+    def resubmit(request_id: str, user, token: str | None = None):
+        request = KnowledgebaseApprovalRequest.get_or_none(KnowledgebaseApprovalRequest.id == request_id)
+        if not request:
+            raise ValueError("Approval request was not found")
+        if request.submitter_user_id != getattr(user, "id", None):
+            raise PermissionError("Only the submitter can resubmit this request")
+        if request.status not in {REJECTED, WITHDRAWN}:
+            raise ValueError("Only rejected or withdrawn approval requests can be resubmitted")
+        return KnowledgebaseApprovalService.submit(request.resource_type, request.resource_id, user, token)
+
+    @staticmethod
+    @DB.connection_context()
+    def replace_reviewers(items: list[dict], operator):
+        existing = {reviewer.reviewer_ruoyi_user_id: reviewer for reviewer in KnowledgebaseApprovalReviewer.select()}
+        seen = set()
+        result = []
+        for item in items:
+            ruoyi_user_id = str(item.get("ruoyi_user_id") or item.get("id") or "").strip()
+            if not ruoyi_user_id or ruoyi_user_id in seen:
+                raise ValueError("Approval reviewer must be unique and have a RuoYi user ID")
+            seen.add(ruoyi_user_id)
+            local_user = User.get_or_none(User.ruoyi_user_id == ruoyi_user_id)
+            reviewer = existing.get(ruoyi_user_id)
+            values = {
+                "reviewer_user_id": getattr(local_user, "id", None),
+                "reviewer_name": str(item.get("name") or item.get("label") or getattr(local_user, "nickname", "") or ""),
+                "enabled": bool(item.get("enabled", True)),
+                "explicit_scopes": bool(item.get("explicit_scopes", False)),
+            }
+            if reviewer:
+                KnowledgebaseApprovalReviewerService.update_by_id(reviewer.id, values)
+            else:
+                reviewer_id = get_uuid()
+                KnowledgebaseApprovalReviewerService.insert(
+                    id=reviewer_id,
+                    reviewer_ruoyi_user_id=ruoyi_user_id,
+                    created_by=getattr(operator, "id", ""),
+                    **values,
+                )
+                reviewer = KnowledgebaseApprovalReviewer.get_by_id(reviewer_id)
+            KnowledgebaseApprovalScopeService.filter_delete([
+                KnowledgebaseApprovalScope.reviewer_id == reviewer.id
+            ])
+            scopes = item.get("department_scopes") or []
+            scope_ids = set()
+            for scope in scopes:
+                department_id = str(scope.get("department_id") or scope.get("id") or "").strip()
+                if not department_id or department_id in scope_ids:
+                    continue
+                scope_ids.add(department_id)
+                KnowledgebaseApprovalScopeService.insert(
+                    id=get_uuid(),
+                    reviewer_id=reviewer.id,
+                    department_id=department_id,
+                    department_name=str(scope.get("department_name") or scope.get("name") or scope.get("label") or ""),
+                    include_children=bool(scope.get("include_children", False)),
+                )
+            result.append(reviewer)
+        for ruoyi_user_id, reviewer in existing.items():
+            if ruoyi_user_id not in seen:
+                KnowledgebaseApprovalReviewerService.update_by_id(reviewer.id, {"enabled": False})
+        return KnowledgebaseApprovalService.list_reviewer_configs()
+
+    @staticmethod
+    def list_reviewer_configs():
+        results = []
+        for reviewer in KnowledgebaseApprovalReviewer.select().order_by(KnowledgebaseApprovalReviewer.create_time.desc()):
+            own_department = ""
+            own_department_name = ""
+            local_user = User.get_or_none(User.id == reviewer.reviewer_user_id) if reviewer.reviewer_user_id else None
+            if not local_user:
+                local_user = User.get_or_none(User.ruoyi_user_id == reviewer.reviewer_ruoyi_user_id)
+            if local_user:
+                own_department = local_user.org_code or ""
+                own_department_name = local_user.org_name or ""
+            scopes = [
+                {
+                    "department_id": scope.department_id,
+                    "department_name": scope.department_name,
+                    "include_children": bool(scope.include_children),
+                    "implicit": False,
+                }
+                for scope in KnowledgebaseApprovalScope.select().where(KnowledgebaseApprovalScope.reviewer_id == reviewer.id)
+            ]
+            explicit_scopes = bool(getattr(reviewer, "explicit_scopes", False))
+            if (
+                not explicit_scopes
+                and own_department
+                and not any(scope["department_id"] == own_department for scope in scopes)
+            ):
+                scopes.insert(
+                    0,
+                    {
+                        "department_id": own_department,
+                        "department_name": own_department_name,
+                        "include_children": False,
+                        "implicit": True,
+                    },
+                )
+            results.append(
+                {
+                    "id": reviewer.id,
+                    "ruoyi_user_id": reviewer.reviewer_ruoyi_user_id,
+                    "user_id": reviewer.reviewer_user_id,
+                    "name": reviewer.reviewer_name,
+                    "enabled": bool(reviewer.enabled),
+                    "explicit_scopes": explicit_scopes,
+                    "own_department_id": own_department,
+                    "own_department_name": own_department_name,
+                    "department_scopes": scopes,
+                }
+            )
+        return results
+
+    @staticmethod
+    def list_config_admins():
+        users = []
+        for user in User.select().order_by(User.nickname):
+            if APPROVAL_MANAGE_PERMISSION in set(user.ruoyi_permissions or []):
+                users.append(
+                    {
+                        "user_id": user.id,
+                        "ruoyi_user_id": user.ruoyi_user_id,
+                        "name": user.name or user.nickname,
+                        "department_id": user.org_code or "",
+                        "department_name": user.org_name or "",
+                        "roles": user.ruoyi_roles or [],
+                        "permission": APPROVAL_MANAGE_PERMISSION,
+                    }
+                )
+        return users
+
+
+from api.db.services.document_service import DocumentService  # noqa: E402
+from api.db.services.knowledgebase_service import KnowledgebaseService  # noqa: E402
+from api.db.services.user_service import UserService  # noqa: E402

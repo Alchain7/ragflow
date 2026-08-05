@@ -843,7 +843,11 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         )
     if source_kb_ids:
         acl_user_id = kwargs.get("user_id") or kwargs.get("tenant_id") or getattr(dialog, "tenant_id", "")
-        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_kbs(source_kb_ids, acl_user_id)
+        allowed_doc_ids = KnowledgebaseService.get_allowed_document_ids_for_kbs(
+            source_kb_ids,
+            acl_user_id,
+            approved_only=True,
+        )
         attachments = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, attachments)
         if any(source_kb_id != effective_kb_id for source_kb_id, effective_kb_id in effective_kb_mapping.items()):
             attachments = KnowledgebaseNormalRoleSyncService.map_document_ids(attachments, effective_kb_mapping)

@@ -15,16 +15,26 @@
 #
 import logging
 
-from quart import request
+from quart import g, request
 
 from api.apps import current_user, login_required
-from api.apps.services import model_config_service
+from api.apps.services import dataset_api_service, model_catalog_service, model_config_service
 from api.utils.api_utils import (
     get_error_argument_result,
     get_error_data_result,
     get_error_permission_result,
     get_result,
 )
+
+
+def _current_ruoyi_token():
+    token = getattr(g, "ruoyi_token", None)
+    if token:
+        return token
+    authorization = request.headers.get("Authorization", "")
+    if authorization[:7].lower() == "bearer ":
+        return authorization[7:].strip()
+    return ""
 
 
 @manager.route("/models", methods=["GET"])  # noqa: F821
@@ -80,6 +90,119 @@ def get_added_models():
             return get_error_data_result(message=result)
     except Exception as e:
         logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/catalog", methods=["GET"])  # noqa: F821
+@login_required
+def get_model_catalog():
+    """List models by ownership/share relationship without exposing credentials."""
+    category = request.args.get("category", "created")
+    keyword = request.args.get("keyword", "")
+    try:
+        success, result = model_catalog_service.list_model_catalog(current_user, category, keyword)
+        if success:
+            return get_result(data=result)
+        if "permission" in str(result).lower() or "only admin" in str(result).lower():
+            return get_error_permission_result(message=result)
+        return get_error_argument_result(message=result)
+    except Exception:
+        logging.exception("Failed to list model catalog")
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/shares", methods=["PUT"])  # noqa: F821
+@login_required
+async def replace_model_shares():
+    """Replace user recipients for one configured model."""
+    data = await request.get_json()
+    required = ("provider_id", "instance_id", "model_name")
+    if not data or any(not data.get(field) for field in required):
+        return get_error_argument_result(message="provider_id, instance_id and model_name are required")
+    recipients = data.get("recipients") or []
+    if not isinstance(recipients, list):
+        return get_error_argument_result(message="recipients must be a list")
+    try:
+        success, result = model_catalog_service.replace_model_shares(
+            current_user,
+            data["provider_id"],
+            data["instance_id"],
+            data["model_name"],
+            recipients,
+            data.get("share_description", ""),
+        )
+        if success:
+            return get_result(data=result)
+        if "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
+        return get_error_data_result(message=result)
+    except Exception:
+        logging.exception("Failed to update model shares")
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/share/options", methods=["GET"])  # noqa: F821
+@login_required
+def list_model_share_options():
+    required = ("provider_id", "instance_id", "model_name")
+    if any(not request.args.get(field) for field in required):
+        return get_error_argument_result(
+            message="provider_id, instance_id and model_name are required"
+        )
+    try:
+        page = max(int(request.args.get("page", 1)), 1)
+        page_size = min(max(int(request.args.get("page_size", 30)), 1), 100)
+        success, result = dataset_api_service.get_share_options(
+            _current_ruoyi_token(),
+            "user",
+            request.args.get("keyword", ""),
+            page,
+            page_size,
+        )
+        if not success:
+            return get_error_data_result(message=result)
+        success, result = model_catalog_service.annotate_model_share_options(
+            current_user,
+            request.args["provider_id"],
+            request.args["instance_id"],
+            request.args["model_name"],
+            result,
+        )
+        if success:
+            return get_result(data=result)
+        if "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
+        return get_error_data_result(message=result)
+    except ValueError as exc:
+        return get_error_argument_result(message=str(exc))
+    except Exception:
+        logging.exception("Failed to list model share options")
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/unified", methods=["PATCH"])  # noqa: F821
+@login_required
+async def set_model_unified():
+    """Mark or unmark one model as an admin-managed unified model candidate."""
+    data = await request.get_json()
+    required = ("provider_id", "instance_id", "model_name")
+    if not data or any(not data.get(field) for field in required) or "enabled" not in data:
+        return get_error_argument_result(message="provider_id, instance_id, model_name and enabled are required")
+    try:
+        success, result = model_catalog_service.set_model_unified(
+            current_user,
+            data["provider_id"],
+            data["instance_id"],
+            data["model_name"],
+            data["enabled"],
+        )
+        if success:
+            return get_result(data=result)
+        if "permission" in str(result).lower():
+            return get_error_permission_result(message=result)
+        return get_error_data_result(message=result)
+    except Exception:
+        logging.exception("Failed to update unified model marker")
         return get_error_data_result(message="Internal server error")
 
 

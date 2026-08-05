@@ -38,6 +38,7 @@ from api.db.services.common_service import CommonService
 from api.db.services.department_service import UserDepartmentService
 from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
+from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
 from common.misc_utils import get_uuid
 from common.ssrf_guard import assert_url_is_safe
 from common.constants import TaskStatus, FileSource, ParserType, MAXIMUM_PAGE_NUMBER
@@ -543,6 +544,7 @@ class FileService(CommonService):
         parser_config_override: dict | None = None,
         department_fields: dict | None = None,
         storage_tenant_id: str | None = None,
+        approval_status: str = "approved",
     ):
         department_fields = UserDepartmentService.required_department_fields(user_id, department_fields)
         preloaded_excel_blobs = self._preload_excel_uploads(file_objs)
@@ -594,6 +596,22 @@ class FileService(CommonService):
                     doc.content_hash = new_hash
                     doc = doc.to_dict()
                     doc.update(department_fields)
+                    doc["approval_status"] = approval_status
+                    doc["approval_request_id"] = None
+                    if new_hash != old_hash:
+                        TaskArtifactCleanupService.cleanup_document_artifacts(
+                            doc_id,
+                            kb.tenant_id,
+                            kb.id,
+                            reset_counters=True,
+                        )
+                        doc.update(
+                            {
+                                "run": str(TaskStatus.UNSTART.value),
+                                "progress": 0,
+                                "progress_msg": "",
+                            }
+                        )
                     DocumentService.update_by_id(doc["id"], doc)
                     if new_hash != old_hash:
                         files.append((doc, blob))
@@ -643,6 +661,7 @@ class FileService(CommonService):
                     "size": len(blob),
                     "thumbnail": thumbnail_location,
                     "content_hash": incoming_fp or xxhash.xxh128(blob).hexdigest(),
+                    "approval_status": approval_status,
                     **department_fields,
                 }
                 DocumentService.insert(doc)

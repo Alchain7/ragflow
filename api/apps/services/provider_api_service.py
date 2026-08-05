@@ -24,6 +24,7 @@ from common.settings import FACTORY_LLM_INFOS
 from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance, delete_models_by_instance_ids, delete_instances_by_provider_ids
 from api.db.services.tenant_model_provider_service import TenantModelProviderService
 from api.db.services.tenant_model_instance_service import TenantModelInstanceService
+from api.db.services.tenant_model_grant_service import TenantModelGrantService
 from api.db.services.tenant_model_service import TenantModelService
 from rag.llm import ChatModel, EmbeddingModel, ModelMeta, OcrModel, RerankModel, TTSModel
 
@@ -169,11 +170,11 @@ def delete_provider(tenant_id: str, provider_name: str):
     if not provider_obj:
         return False, f"Provider {provider_name} not found"
     instance_objs = TenantModelInstanceService.get_all_by_provider_id(provider_obj.id)
-    if not instance_objs:
-        return False, f"No instances found for provider {provider_name}"
-    instance_ids = [instance_obj.id for instance_obj in instance_objs]
-    delete_models_by_instance_ids(instance_ids)
-    delete_instances_by_provider_ids([provider_obj.id])
+    if instance_objs:
+        instance_ids = [instance_obj.id for instance_obj in instance_objs]
+        TenantModelGrantService.delete_by_instance_ids(instance_ids)
+        delete_models_by_instance_ids(instance_ids)
+        delete_instances_by_provider_ids([provider_obj.id])
     TenantModelProviderService.delete_by_tenant_id_and_provider_name(tenant_id, provider_name)
     return True, "success"
 
@@ -556,13 +557,115 @@ def show_provider_instance(tenant_id: str, provider_name: str, instance_name: st
         return False, f"No instance found for provider '{provider_name}' and instance '{instance_name}'"
 
     extra_fields = json.loads(instance_obj.extra) if instance_obj.extra else {}
+    api_key = instance_obj.api_key
+    if api_key:
+        try:
+            parsed_api_key = json.loads(api_key)
+            if isinstance(parsed_api_key, dict):
+                api_key = parsed_api_key
+        except (json.JSONDecodeError, TypeError):
+            pass
+
     return True, {
         "id": instance_obj.id,
         "instance_name": instance_obj.instance_name,
         "provider_id": provider_id,
+        "api_key": api_key,
+        "base_url": extra_fields.get("base_url", ""),
         "region": extra_fields.get("region", ""),
         "status": instance_obj.status
     }
+
+
+async def update_provider_instance(
+    tenant_id: str,
+    provider_name: str,
+    instance_name: str,
+    api_key: str | dict | None = None,
+    base_url: str | None = None,
+    region: str | None = None,
+    model_info: list[dict] | None = None,
+):
+    """Update and verify an existing provider instance."""
+    provider_obj = TenantModelProviderService.get_by_tenant_id_and_provider_name(
+        tenant_id, provider_name
+    )
+    if not provider_obj:
+        return False, f"No provider found for provider '{provider_name}'"
+
+    instance_obj = TenantModelInstanceService.get_by_provider_id_and_instance_name(
+        provider_obj.id, instance_name
+    )
+    if not instance_obj:
+        return False, (
+            f"No instance found for provider '{provider_name}' "
+            f"and instance '{instance_name}'"
+        )
+
+    extra_fields = json.loads(instance_obj.extra) if instance_obj.extra else {}
+    effective_base_url = (
+        extra_fields.get("base_url", "")
+        if base_url is None
+        else _normalize_provider_base_url(provider_name, base_url)
+    )
+    effective_region = (
+        extra_fields.get("region", "") if region is None else region
+    )
+
+    if api_key is None:
+        effective_api_key = instance_obj.api_key
+        try:
+            parsed_api_key = json.loads(effective_api_key)
+            if isinstance(parsed_api_key, dict):
+                effective_api_key = parsed_api_key
+        except (json.JSONDecodeError, TypeError):
+            pass
+    else:
+        effective_api_key = api_key
+
+    success, msg = await verify_api_key(
+        provider_name,
+        effective_api_key,
+        effective_base_url,
+        effective_region,
+        model_info,
+    )
+    if not success:
+        return False, msg
+
+    api_key_str = (
+        effective_api_key
+        if isinstance(effective_api_key, str)
+        else json.dumps(effective_api_key)
+    )
+    same_key_instance = TenantModelInstanceService.get_by_provider_id_and_api_key(
+        provider_obj.id, api_key_str
+    )
+    if same_key_instance and same_key_instance.id != instance_obj.id:
+        return False, (
+            f"Already exist instance: {same_key_instance.instance_name} "
+            "with the same api_key"
+        )
+
+    if base_url is not None:
+        if effective_base_url:
+            extra_fields["base_url"] = effective_base_url
+        else:
+            extra_fields.pop("base_url", None)
+    if region is not None:
+        if effective_region:
+            extra_fields["region"] = effective_region
+        else:
+            extra_fields.pop("region", None)
+
+    TenantModelInstanceService.update_by_id(
+        instance_obj.id,
+        {
+            "api_key": api_key_str,
+            "extra": json.dumps(extra_fields),
+        },
+    )
+    return True, "success"
 
 
 def drop_provider_instances(tenant_id: str, provider_name: str, instance_names: list):
@@ -589,6 +692,7 @@ def drop_provider_instances(tenant_id: str, provider_name: str, instance_names: 
         instance_ids.append(instance_obj.id)
     if not_exist_instances:
         return False, f"No instance found for provider '{provider_name}' and instance '{not_exist_instances}'"
+    TenantModelGrantService.delete_by_instance_ids(instance_ids)
     delete_models_by_instance_ids(instance_ids)
     TenantModelInstanceService.delete_by_ids(instance_ids)
     return True, None

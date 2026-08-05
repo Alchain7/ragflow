@@ -768,7 +768,7 @@ def fill_db_model_object(model_object, human_model_dict):
 
 
 class User(DataBaseModel, AuthUser):
-    SENSITIVE_FIELDS = {"password", "access_token", "email", "id_card", "name", "org_code", "org_name", "jh", "phone", "ruoyi_user_id", "ruoyi_roles", "ruoyi_permissions"}
+    SENSITIVE_FIELDS = {"password", "access_token", "email", "id_card", "name", "org_code", "org_name", "jh", "phone", "ruoyi_user_id", "ruoyi_roles", "ruoyi_permissions", "ruoyi_role_data_scopes"}
 
     id = CharField(max_length=32, primary_key=True)
     access_token = CharField(max_length=255, null=True, index=True)
@@ -778,6 +778,7 @@ class User(DataBaseModel, AuthUser):
     ruoyi_user_id = CharField(max_length=64, null=True, help_text="RuoYi sys_user.user_id", unique=True)
     ruoyi_roles = ListField(null=True, default=list, help_text="RuoYi role keys")
     ruoyi_permissions = ListField(null=True, default=list, help_text="RuoYi permission codes")
+    ruoyi_role_data_scopes = ListField(null=True, default=list, help_text="RuoYi role data scopes for knowledgebase department read")
     ruoyi_dept_ancestors = ListField(null=True, default=list, help_text="RuoYi department ancestor IDs")
     org_code = CharField(max_length=64, null=True, help_text="organization code", index=True)
     org_name = CharField(max_length=128, null=True, help_text="organization name", index=True)
@@ -822,6 +823,7 @@ class User(DataBaseModel, AuthUser):
             result["ruoyiUserId"] = self.ruoyi_user_id
             result["ruoyiRoles"] = self.ruoyi_roles or []
             result["permissions"] = self.ruoyi_permissions or []
+            result["roleDataScopes"] = self.ruoyi_role_data_scopes or []
         logging.debug("User %s serialized safely, filtered fields: %s", self.id, self.SENSITIVE_FIELDS)
         return result
 
@@ -956,6 +958,8 @@ class Knowledgebase(DataBaseModel):
     category = CharField(max_length=64, null=False, default="", help_text="KB category from RuoYi dict ragflow_kb_category", index=True)
     department_id = CharField(max_length=64, null=True, help_text="RuoYi department ID at creation time", index=True)
     department_name = CharField(max_length=128, null=True, help_text="RuoYi department name at creation time")
+    approval_status = CharField(max_length=16, null=False, default="approved", help_text="pending|approved|rejected|withdrawn", index=True)
+    approval_request_id = CharField(max_length=32, null=True, help_text="Latest knowledgebase approval request ID", index=True)
     embd_id = CharField(max_length=128, null=False, help_text="default embedding model ID", index=True)
     tenant_embd_id = IntegerField(null=True, help_text="id in tenant_llm", index=True)
     permission = CharField(max_length=16, null=False, help_text="me|team", default="me", index=True)
@@ -995,6 +999,7 @@ class KnowledgebaseAcl(DataBaseModel):
     target_name = CharField(max_length=128, null=True, help_text="Display name copied from RuoYi")
     include_children = BooleanField(null=False, default=False, help_text="For dept target only", index=True)
     access_level = CharField(max_length=16, null=False, default="viewer", help_text="viewer", index=True)
+    share_description = TextField(null=True, default="", help_text="Description shown to share recipients")
     created_by = CharField(max_length=32, null=False, help_text="RAGFlow owner user ID", index=True)
 
     class Meta:
@@ -1049,6 +1054,8 @@ class Document(DataBaseModel):
     created_by = CharField(max_length=32, null=False, help_text="who created it", index=True)
     department_id = CharField(max_length=64, null=True, help_text="RuoYi department ID at upload time", index=True)
     department_name = CharField(max_length=128, null=True, help_text="RuoYi department name at upload time")
+    approval_status = CharField(max_length=16, null=False, default="approved", help_text="pending|approved|rejected|withdrawn", index=True)
+    approval_request_id = CharField(max_length=32, null=True, help_text="Latest document approval request ID", index=True)
     name = CharField(max_length=1000, null=True, help_text="file name", index=False)
     location = CharField(max_length=1000, null=True, help_text="where dose it store", index=False)
     size = BigIntegerField(default=0, index=True)
@@ -1067,6 +1074,71 @@ class Document(DataBaseModel):
 
     class Meta:
         db_table = "document"
+
+
+class KnowledgebaseApprovalReviewer(DataBaseModel):
+    """RuoYi users configured to review knowledgebase submissions."""
+
+    id = CharField(max_length=32, primary_key=True)
+    reviewer_ruoyi_user_id = CharField(max_length=64, null=False, unique=True, index=True)
+    reviewer_user_id = CharField(max_length=32, null=True, index=True)
+    reviewer_name = CharField(max_length=128, null=False, default="")
+    enabled = BooleanField(null=False, default=True, index=True)
+    explicit_scopes = BooleanField(
+        null=False,
+        default=False,
+        index=True,
+        help_text="Whether approval departments are defined only by scope rows",
+    )
+    created_by = CharField(max_length=32, null=False, index=True)
+
+    class Meta:
+        db_table = "knowledgebase_approval_reviewer"
+
+
+class KnowledgebaseApprovalScope(DataBaseModel):
+    """Department scopes assigned to an approval reviewer."""
+
+    id = CharField(max_length=32, primary_key=True)
+    reviewer_id = CharField(max_length=32, null=False, index=True)
+    department_id = CharField(max_length=64, null=False, index=True)
+    department_name = CharField(max_length=128, null=False, default="")
+    include_children = BooleanField(null=False, default=False, index=True)
+
+    class Meta:
+        db_table = "knowledgebase_approval_scope"
+        indexes = (
+            (("reviewer_id", "department_id"), True),
+        )
+
+
+class KnowledgebaseApprovalRequest(DataBaseModel):
+    """Immutable decision history for knowledgebase and document approval submissions."""
+
+    id = CharField(max_length=32, primary_key=True)
+    resource_type = CharField(max_length=16, null=False, help_text="dataset|document", index=True)
+    resource_id = CharField(max_length=32, null=False, index=True)
+    kb_id = CharField(max_length=32, null=False, index=True)
+    tenant_id = CharField(max_length=32, null=False, index=True)
+    submitter_user_id = CharField(max_length=32, null=False, index=True)
+    submitter_ruoyi_user_id = CharField(max_length=64, null=True, index=True)
+    submitter_name = CharField(max_length=128, null=False, default="")
+    department_id = CharField(max_length=64, null=True, index=True)
+    department_name = CharField(max_length=128, null=True)
+    status = CharField(max_length=16, null=False, default="pending", help_text="pending|approved|rejected|withdrawn", index=True)
+    reason = TextField(null=True)
+    reviewer_user_id = CharField(max_length=32, null=True, index=True)
+    reviewer_ruoyi_user_id = CharField(max_length=64, null=True, index=True)
+    reviewer_name = CharField(max_length=128, null=True)
+    reviewed_at = DateTimeField(null=True, index=True)
+    submission_no = IntegerField(null=False, default=1)
+
+    class Meta:
+        db_table = "knowledgebase_approval_request"
+        indexes = (
+            (("resource_type", "resource_id", "submission_no"), True),
+            (("status", "department_id"), False),
+        )
 
 
 class File(DataBaseModel):
@@ -1575,6 +1647,25 @@ class TenantModel(DataBaseModel):
         db_table = "tenant_model"
 
 
+class TenantModelGrant(DataBaseModel):
+    id = CharField(max_length=32, primary_key=True)
+    owner_tenant_id = CharField(max_length=32, null=False, index=True)
+    provider_id = CharField(max_length=32, null=False, index=True)
+    instance_id = CharField(max_length=32, null=False, index=True)
+    model_name = CharField(max_length=128, null=False, index=True)
+    target_type = CharField(max_length=16, null=False, help_text="user|platform", index=True)
+    target_id = CharField(max_length=64, null=False, index=True)
+    target_name = CharField(max_length=128, null=True)
+    share_description = TextField(null=True, default="", help_text="Description shown to share recipients")
+    created_by = CharField(max_length=32, null=False, index=True)
+
+    class Meta:
+        db_table = "tenant_model_grant"
+        indexes = (
+            (("provider_id", "instance_id", "model_name", "target_type", "target_id"), True),
+        )
+
+
 class TenantModelGroup(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     group_type = CharField(max_length=32, null=False, index=False, help_text="Group type")
@@ -2029,6 +2120,7 @@ def migrate_db():
     alter_db_add_column(migrator, "user", "ruoyi_user_id", CharField(max_length=64, null=True, help_text="RuoYi sys_user.user_id", index=True))
     alter_db_add_column(migrator, "user", "ruoyi_roles", ListField(null=True, default=list, help_text="RuoYi role keys"))
     alter_db_add_column(migrator, "user", "ruoyi_permissions", ListField(null=True, default=list, help_text="RuoYi permission codes"))
+    alter_db_add_column(migrator, "user", "ruoyi_role_data_scopes", ListField(null=True, default=list, help_text="RuoYi role data scopes for knowledgebase department read"))
     alter_db_add_column(migrator, "user", "ruoyi_dept_ancestors", ListField(null=True, default=list, help_text="RuoYi department ancestor IDs"))
     alter_db_add_column(migrator, "user", "org_code", CharField(max_length=64, null=True, help_text="organization code", index=True))
     alter_db_add_column(migrator, "user", "org_name", CharField(max_length=128, null=True, help_text="organization name", index=True))
@@ -2050,6 +2142,11 @@ def migrate_db():
     alter_db_add_column(migrator, "knowledgebase", "category", CharField(max_length=64, null=False, default="", help_text="KB category from RuoYi dict ragflow_kb_category", index=True))
     alter_db_add_column(migrator, "knowledgebase", "department_id", CharField(max_length=64, null=True, help_text="RuoYi department ID at creation time", index=True))
     alter_db_add_column(migrator, "knowledgebase", "department_name", CharField(max_length=128, null=True, help_text="RuoYi department name at creation time"))
+    alter_db_add_column(migrator, "knowledgebase", "approval_status", CharField(max_length=16, null=False, default="approved", help_text="pending|approved|rejected|withdrawn", index=True))
+    alter_db_add_column(migrator, "knowledgebase", "approval_request_id", CharField(max_length=32, null=True, help_text="Latest knowledgebase approval request ID", index=True))
+    alter_db_add_column(migrator, "knowledgebase_approval_reviewer", "explicit_scopes", BooleanField(null=False, default=False, index=True, help_text="Whether approval departments are defined only by scope rows"))
+    alter_db_add_column(migrator, "knowledgebase_acl", "share_description", TextField(null=True, default="", help_text="Description shown to share recipients"))
+    alter_db_add_column(migrator, "tenant_model_grant", "share_description", TextField(null=True, default="", help_text="Description shown to share recipients"))
     alter_db_add_column(migrator, "api_token", "beta", CharField(max_length=255, null=True, index=True))
     alter_db_add_column(migrator, "task", "digest", TextField(null=True, help_text="task digest", default=""))
     alter_db_add_column(migrator, "task", "chunk_ids", LongTextField(null=True, help_text="chunk ids", default=""))
@@ -2068,6 +2165,8 @@ def migrate_db():
     alter_db_add_column(migrator, "document", "suffix", CharField(max_length=32, null=False, default="", help_text="The real file extension suffix", index=True))
     alter_db_add_column(migrator, "document", "department_id", CharField(max_length=64, null=True, help_text="RuoYi department ID at upload time", index=True))
     alter_db_add_column(migrator, "document", "department_name", CharField(max_length=128, null=True, help_text="RuoYi department name at upload time"))
+    alter_db_add_column(migrator, "document", "approval_status", CharField(max_length=16, null=False, default="approved", help_text="pending|approved|rejected|withdrawn", index=True))
+    alter_db_add_column(migrator, "document", "approval_request_id", CharField(max_length=32, null=True, help_text="Latest document approval request ID", index=True))
     alter_db_add_column(migrator, "api_4_conversation", "errors", TextField(null=True, help_text="errors"))
     alter_db_add_column(migrator, "dialog", "meta_data_filter", JSONField(null=True, default={}))
     alter_db_column_type(migrator, "canvas_template", "title", JSONField(null=True, default=dict, help_text="Canvas title"))

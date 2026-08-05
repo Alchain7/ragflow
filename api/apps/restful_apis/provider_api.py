@@ -25,13 +25,12 @@ from api.utils.api_utils import (
     get_error_permission_result,
     get_result,
 )
-from api.apps.services import model_config_service, provider_api_service
+from api.apps.services import model_catalog_service, provider_api_service
 
 
 def _ensure_can_manage_personal_models():
-    role = model_config_service.get_user_model_config_role(current_user)
-    if role not in (model_config_service.ROLE_ADMIN, model_config_service.ROLE_EDITOR):
-        return get_error_permission_result(message="common users cannot personalize model config")
+    if not model_catalog_service.can_create_models(current_user):
+        return get_error_permission_result(message="Missing RuoYi permission: ragflow:models:create")
     return None
 
 
@@ -525,12 +524,47 @@ def show_provider_instance(tenant_id: str = None, provider_name: str = None, ins
         schema:
           type: object
     """
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
     try:
         success, result = provider_api_service.show_provider_instance(tenant_id, provider_name, instance_name)
         if success:
             return get_result(data=result)
         else:
             return get_error_data_result(message=result)
+    except Exception as e:
+        logging.exception(e)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/providers/<provider_name>/instances/<instance_name>", methods=["PATCH"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def update_provider_instance(tenant_id: str = None, provider_name: str = None, instance_name: str = None):
+    """Update the credentials and endpoint of a provider instance."""
+    permission_error = _ensure_can_manage_personal_models()
+    if permission_error:
+        return permission_error
+
+    data = await request.get_json()
+    if not data:
+        return get_error_argument_result(message="request body is required")
+
+    try:
+        success, msg = await provider_api_service.update_provider_instance(
+            tenant_id,
+            provider_name,
+            instance_name,
+            data.get("api_key"),
+            data.get("base_url") if "base_url" in data else None,
+            data.get("region") if "region" in data else None,
+            data.get("model_info"),
+        )
+        if success:
+            return get_result(message=msg)
+        return get_error_data_result(message=msg)
     except Exception as e:
         logging.exception(e)
         return get_error_data_result(message="Internal server error")

@@ -43,6 +43,11 @@ from api.db.services.document_service import DocumentService
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import ExcelRowLimitExceededError, FileService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
+from api.db.services.knowledgebase_approval_service import (
+    APPROVED,
+    PENDING,
+    KnowledgebaseApprovalService,
+)
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.task_service import TaskService, cancel_all_task_of
 from api.db.services.task_artifact_cleanup_service import TaskArtifactCleanupService
@@ -61,6 +66,35 @@ from api.utils.file_utils import filename_type, storage_object_key, thumbnail
 from api.utils.web_utils import CONTENT_TYPE_MAP, html2pdf, is_valid_url, apply_safe_file_response_headers
 from common.ssrf_guard import assert_url_is_safe
 from rag.nlp import search
+
+
+LEGACY_OFFICE_UPLOAD_EXTENSIONS = {".doc", ".ppt", ".xls"}
+
+
+def _legacy_office_upload_names(file_objs):
+    return [
+        file_obj.filename
+        for file_obj in file_objs
+        if file_obj
+        and file_obj.filename
+        and Path(file_obj.filename).suffix.lower() in LEGACY_OFFICE_UPLOAD_EXTENSIONS
+    ]
+
+
+def _legacy_office_upload_error(file_objs):
+    unsupported_names = _legacy_office_upload_names(file_objs)
+    if not unsupported_names:
+        return None
+    return get_error_argument_result(
+        "Legacy Office formats are not supported: "
+        f"{', '.join(unsupported_names)}. Use .docx, .pptx, or .xlsx instead."
+    )
+
+
+def _current_user_object():
+    """Resolve Flask-Login's LocalProxy before work moves to a worker thread."""
+    resolver = getattr(current_user, "_get_current_object", None)
+    return resolver() if resolver else current_user
 
 
 @manager.route("/documents/upload", methods=["POST"])  # noqa: F821
@@ -103,6 +137,10 @@ async def upload_info(tenant_id: str):
 
     if not file_objs and not url:
         return get_error_argument_result("Missing input: provide multipart file(s) or url")
+
+    legacy_office_error = _legacy_office_upload_error(file_objs)
+    if legacy_office_error:
+        return legacy_office_error
 
     try:
         if url and not file_objs:
@@ -199,6 +237,10 @@ async def update_document(tenant_id, dataset_id, document_id):
         return get_error_data_result(message=format_validation_error_message(e), code=RetCode.DATA_ERROR)
 
     doc = docs[0]
+    if doc.approval_status != APPROVED:
+        return get_error_data_result(
+            message="This document is awaiting approval and cannot be modified."
+        )
 
     # further check with inner status (from DB)
     error_msg, error_code = validate_document_update_fields(update_doc_req, doc, req)
@@ -443,6 +485,7 @@ async def upload_document(dataset_id, tenant_id):
     """
     upload_type = (request.args.get("type") or "local").lower()
     ruoyi_token = request.headers.get("Authorization", "")
+    user = _current_user_object()
     e, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not e:
         logging.error(f"Can't find the dataset with ID {dataset_id}!")
@@ -457,11 +500,25 @@ async def upload_document(dataset_id, tenant_id):
     except MissingDepartmentError as exc:
         return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
 
+    if not await thread_pool_exec(
+        KnowledgebaseApprovalService.has_reviewer_for_department,
+        department_fields.get("department_id", ""),
+        ruoyi_token,
+    ):
+        return get_error_data_result(
+            message="当前知识库所属部门尚未配置审核人，请联系管理员配置后再上传。",
+            code=RetCode.DATA_ERROR,
+        )
+
     if upload_type == "web":
-        return await _upload_web_document(dataset_id, kb, tenant_id, department_fields, ruoyi_token)
+        return await _upload_web_document(
+            dataset_id, kb, tenant_id, department_fields, ruoyi_token, user
+        )
 
     if upload_type == "empty":
-        return await _upload_empty_document(dataset_id, kb, tenant_id, department_fields)
+        return await _upload_empty_document(
+            dataset_id, kb, tenant_id, department_fields, ruoyi_token, user
+        )
 
     if upload_type != "local":
         return get_error_data_result(
@@ -469,10 +526,14 @@ async def upload_document(dataset_id, tenant_id):
             code=RetCode.ARGUMENT_ERROR,
         )
 
-    return await _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token)
+    return await _upload_local_documents(
+        kb, tenant_id, department_fields, ruoyi_token, user
+    )
 
 
-async def _upload_web_document(dataset_id, kb, tenant_id, department_fields, ruoyi_token):
+async def _upload_web_document(
+    dataset_id, kb, tenant_id, department_fields, ruoyi_token, user
+):
     form = await request.form
     name = (form.get("name") or "").strip()
     url = form.get("url")
@@ -501,6 +562,14 @@ async def _upload_web_document(dataset_id, kb, tenant_id, department_fields, ruo
             ruoyi_token,
             lambda: _store_web_document(dataset_id, kb, tenant_id, department_fields, name, blob),
         )
+        approval = await thread_pool_exec(
+            KnowledgebaseApprovalService.submit_document,
+            doc["id"],
+            user,
+            ruoyi_token,
+        )
+        doc["approval_status"] = PENDING
+        doc["approval_request_id"] = approval.id
         return get_result(data=map_doc_keys_with_run_status(doc, run_status="0"))
     except KnowledgeStorageQuotaError as exc:
         return _knowledge_storage_quota_error_response(exc)
@@ -536,6 +605,7 @@ def _store_web_document(dataset_id, kb, tenant_id, department_fields, name, blob
         "name": filename,
         "location": location,
         "size": len(blob),
+        "approval_status": PENDING,
         "thumbnail": thumbnail(filename, blob),
         "suffix": Path(filename).suffix.lstrip("."),
         **department_fields,
@@ -554,7 +624,9 @@ def _store_web_document(dataset_id, kb, tenant_id, department_fields, name, blob
     return doc
 
 
-async def _upload_empty_document(dataset_id, kb, tenant_id, department_fields):
+async def _upload_empty_document(
+    dataset_id, kb, tenant_id, department_fields, ruoyi_token, user
+):
     req = await get_request_json()
     name = (req.get("name") or "").strip()
 
@@ -589,16 +661,27 @@ async def _upload_empty_document(dataset_id, kb, tenant_id, department_fields):
                 "suffix": Path(name).suffix.lstrip("."),
                 "location": "",
                 "size": 0,
+                "approval_status": PENDING,
                 **department_fields,
             }
         )
         FileService.add_file_from_kb(doc.to_dict(), kb_folder["id"], kb.tenant_id)
+        approval = await thread_pool_exec(
+            KnowledgebaseApprovalService.submit_document,
+            doc.id,
+            user,
+            ruoyi_token,
+        )
+        doc.approval_status = PENDING
+        doc.approval_request_id = approval.id
         return get_result(data=map_doc_keys(doc))
     except Exception as e:
         return server_error_response(e)
 
 
-async def _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token):
+async def _upload_local_documents(
+    kb, tenant_id, department_fields, ruoyi_token, user
+):
     form = await request.form
     files = await request.files
     if "file" not in files:
@@ -606,6 +689,9 @@ async def _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token)
         return get_error_data_result(message="No file part!", code=RetCode.ARGUMENT_ERROR)
 
     file_objs = files.getlist("file")
+    legacy_office_error = _legacy_office_upload_error(file_objs)
+    if legacy_office_error:
+        return legacy_office_error
     for file_obj in file_objs:
         if file_obj is None or file_obj.filename is None or file_obj.filename == "":
             logging.error("No file selected!")
@@ -644,6 +730,7 @@ async def _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token)
             parser_config_override=parser_config_override,
             department_fields=department_fields,
             storage_tenant_id=kb.tenant_id,
+            approval_status=PENDING,
         )
 
     try:
@@ -669,6 +756,19 @@ async def _upload_local_documents(kb, tenant_id, department_fields, ruoyi_token)
         return get_error_data_result(message=msg, code=RetCode.DATA_ERROR)
 
     files = [f[0] for f in files]  # remove the blob
+    try:
+        approval_requests = await thread_pool_exec(
+            lambda: [
+                KnowledgebaseApprovalService.submit_document(doc["id"], user, ruoyi_token)
+                for doc in files
+            ]
+        )
+    except Exception as exc:
+        logging.exception("Failed to create document approval requests")
+        return get_error_data_result(message=str(exc), code=RetCode.SERVER_ERROR)
+    for doc, approval in zip(files, approval_requests):
+        doc["approval_status"] = PENDING
+        doc["approval_request_id"] = approval.id
     return_raw_files = request.args.get("return_raw_files", "false").lower() == "true"
 
     if return_raw_files:
@@ -801,17 +901,34 @@ def list_docs(dataset_id, tenant_id):
                     type: string
                     description: Processing status.
     """
+    approval_doc_ids = None
     if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
-        logging.error(f"You don't own the dataset {dataset_id}. ")
-        return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
+        approval_doc_ids = [
+            doc.id
+            for doc in DocumentService.query(kb_id=dataset_id)
+            if KnowledgebaseApprovalService.can_read_document(
+                current_user,
+                doc.id,
+                request.headers.get("Authorization", ""),
+            )
+        ]
+        if approval_doc_ids:
+            pass
+        else:
+            logging.error(f"You don't own the dataset {dataset_id}. ")
+            return get_error_data_result(message=f"You don't own the dataset {dataset_id}. ")
 
     if request.args.get("type") == "filter":
-        err_code, err_msg, payload, total = _get_doc_filters_with_request(request, dataset_id, tenant_id)
+        err_code, err_msg, payload, total = _get_doc_filters_with_request(
+            request, dataset_id, tenant_id, approval_doc_ids
+        )
         if err_code != RetCode.SUCCESS:
             return get_data_error_result(code=err_code, message=err_msg)
         return get_json_result(data={"total": total, "filter": payload})
 
-    err_code, err_msg, payload, total = _get_docs_with_request(request, dataset_id, tenant_id)
+    err_code, err_msg, payload, total = _get_docs_with_request(
+        request, dataset_id, tenant_id, approval_doc_ids
+    )
     if err_code != RetCode.SUCCESS:
         return get_data_error_result(code=err_code, message=err_msg)
 
@@ -826,7 +943,7 @@ def list_docs(dataset_id, tenant_id):
     return get_json_result(data={"total": total, "docs": renamed_doc_list})
 
 
-def _get_docs_with_request(req, dataset_id:str, tenant_id: str):
+def _get_docs_with_request(req, dataset_id: str, tenant_id: str, approval_doc_ids: list[str] | None = None):
     """Get documents with request parameters from a dataset.
 
     This function extracts filtering parameters from the request and returns
@@ -902,7 +1019,16 @@ def _get_docs_with_request(req, dataset_id:str, tenant_id: str):
         return RetCode.DATA_ERROR, f"Should not provide both 'id':{doc_id} and 'ids'{doc_ids}"
     if len(doc_ids) > 0:
         doc_ids_filter = doc_ids
-    allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(dataset_id, tenant_id)
+    allowed_doc_ids = KnowledgebaseService.get_allowed_document_ids_for_kbs(
+        [dataset_id],
+        tenant_id,
+        approved_only=False,
+    )
+    if approval_doc_ids is not None:
+        if allowed_doc_ids is None:
+            allowed_doc_ids = approval_doc_ids
+        else:
+            allowed_doc_ids = [doc_id for doc_id in allowed_doc_ids if doc_id in set(approval_doc_ids)]
     doc_ids_filter = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, doc_ids_filter)
 
     docs, total = DocumentService.get_by_kb_id(dataset_id, page, page_size, orderby, desc, keywords, run_status_converted, types, suffix,
@@ -917,7 +1043,12 @@ def _get_docs_with_request(req, dataset_id:str, tenant_id: str):
     return RetCode.SUCCESS, "", docs, total
 
 
-def _get_doc_filters_with_request(req, dataset_id: str, tenant_id: str | None = None):
+def _get_doc_filters_with_request(
+    req,
+    dataset_id: str,
+    tenant_id: str | None = None,
+    approval_doc_ids: list[str] | None = None,
+):
     """Get aggregated document filters with request parameters from a dataset."""
     q = req.args
 
@@ -939,7 +1070,16 @@ def _get_doc_filters_with_request(req, dataset_id: str, tenant_id: str | None = 
 
     filter_kwargs = {}
     if tenant_id:
-        allowed_doc_ids = KnowledgebaseAclService.get_allowed_doc_ids_for_user(dataset_id, tenant_id)
+        allowed_doc_ids = KnowledgebaseService.get_allowed_document_ids_for_kbs(
+            [dataset_id],
+            tenant_id,
+            approved_only=False,
+        )
+        if approval_doc_ids is not None:
+            if allowed_doc_ids is None:
+                allowed_doc_ids = approval_doc_ids
+            else:
+                allowed_doc_ids = [doc_id for doc_id in allowed_doc_ids if doc_id in set(approval_doc_ids)]
         filter_kwargs["doc_ids"] = KnowledgebaseAclService.merge_allowed_doc_ids(allowed_doc_ids, None)
     docs_filter, total = DocumentService.get_filter_by_kb_id(dataset_id, keywords, run_status_converted, types, suffix, **filter_kwargs)
     return RetCode.SUCCESS, "", docs_filter, total
@@ -1540,6 +1680,8 @@ async def parse_documents(tenant_id, dataset_id):
     found, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not found:
         return get_error_data_result(message=f"Cannot find the dataset {dataset_id}.")
+    if kb.approval_status != APPROVED:
+        return get_error_data_result(message="The knowledgebase is awaiting approval and cannot be parsed yet.")
 
     req = await get_request_json()
     if req is None:
@@ -1570,6 +1712,16 @@ async def parse_documents(tenant_id, dataset_id):
         # Still parse valid documents, but return error code
         if not valid_doc_ids:
             return get_error_data_result(message=f"Documents not found: {not_found_ids}")
+
+    pending_doc_ids = [
+        doc_id
+        for doc_id in valid_doc_ids
+        if not KnowledgebaseApprovalService.document_is_approved(doc_id)
+    ]
+    if pending_doc_ids:
+        return get_error_data_result(
+            message=f"Documents are awaiting approval: {pending_doc_ids}"
+        )
 
     try:
         def _run_sync():
@@ -1810,7 +1962,15 @@ async def _serve_document_image(image_id: str, expected_doc_id: str | None = Non
     doc_id = await thread_pool_exec(_resolve_document_id_for_image, bucket, object_name)
     if not doc_id or (expected_doc_id and doc_id != expected_doc_id):
         return get_data_error_result(message="Image not found.")
-    if not await thread_pool_exec(DocumentService.accessible, doc_id, current_user.id):
+    can_access = await thread_pool_exec(DocumentService.accessible, doc_id, current_user.id)
+    if not can_access:
+        can_access = await thread_pool_exec(
+            KnowledgebaseApprovalService.can_read_document,
+            _current_user_object(),
+            doc_id,
+            request.headers.get("Authorization", ""),
+        )
+    if not can_access:
         return get_data_error_result(message="Image not found.")
 
     data = await thread_pool_exec(settings.STORAGE_IMPL.get, bucket, object_name)
@@ -2004,6 +2164,11 @@ async def batch_update_document_status(tenant_id, dataset_id):
                 has_error = True
                 continue
 
+            if doc.approval_status != APPROVED:
+                result[doc_id] = {"error": "Document is awaiting approval."}
+                has_error = True
+                continue
+
             current_status = str(doc.status)
             if current_status == status:
                 result[doc_id] = {"status": status}
@@ -2053,7 +2218,15 @@ async def get(doc_id):
     enumeration.
     """
     try:
-        if not DocumentService.accessible(doc_id, current_user.id):
+        can_access = await thread_pool_exec(DocumentService.accessible, doc_id, current_user.id)
+        if not can_access:
+            can_access = await thread_pool_exec(
+                KnowledgebaseApprovalService.can_read_document,
+                _current_user_object(),
+                doc_id,
+                request.headers.get("Authorization", ""),
+            )
+        if not can_access:
             return get_data_error_result(message="Document not found!")
 
         e, doc = DocumentService.get_by_id(doc_id)
@@ -2127,7 +2300,15 @@ async def download(dataset_id, document_id):
     """
     if not document_id:
         return get_error_data_result(message="Specify document_id please.")
-    if not DocumentService.accessible(document_id, current_user.id):
+    can_access = await thread_pool_exec(DocumentService.accessible, document_id, current_user.id)
+    if not can_access:
+        can_access = await thread_pool_exec(
+            KnowledgebaseApprovalService.can_read_document,
+            _current_user_object(),
+            document_id,
+            request.headers.get("Authorization", ""),
+        )
+    if not can_access:
         return get_error_data_result(message=f"The dataset not own the document {document_id}.")
     doc = DocumentService.query(kb_id=dataset_id, id=document_id)
     if not doc:
@@ -2186,7 +2367,15 @@ async def download_document(document_id):
     """
     if not document_id:
         return get_error_data_result(message="Specify document_id please.")
-    if not DocumentService.accessible(document_id, current_user.id):
+    can_access = await thread_pool_exec(DocumentService.accessible, document_id, current_user.id)
+    if not can_access:
+        can_access = await thread_pool_exec(
+            KnowledgebaseApprovalService.can_read_document,
+            _current_user_object(),
+            document_id,
+            request.headers.get("Authorization", ""),
+        )
+    if not can_access:
         return get_error_data_result(message=f"The dataset not own the document {document_id}.")
     doc = DocumentService.query(id=document_id)
     if not doc:

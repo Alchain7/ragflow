@@ -103,6 +103,31 @@ def _department_order(value: Any) -> int:
         return 0
 
 
+def _user_department_values(row: Mapping[str, Any]) -> tuple[str, str]:
+    department = row.get("dept")
+    if not isinstance(department, Mapping):
+        department = {}
+    department_id = _clean_department_value(
+        row.get("deptId")
+        or row.get("dept_id")
+        or row.get("orgCode")
+        or row.get("org_code")
+        or department.get("deptId")
+        or department.get("dept_id")
+        or department.get("id")
+    )
+    department_name = _clean_department_value(
+        row.get("deptName")
+        or row.get("dept_name")
+        or row.get("orgName")
+        or row.get("org_name")
+        or department.get("deptName")
+        or department.get("dept_name")
+        or department.get("name")
+    )
+    return department_id, department_name
+
+
 def _normalize_department_tree(rows: list[Any]) -> list[dict[str, Any]]:
     nodes: dict[str, dict[str, Any]] = {}
 
@@ -279,17 +304,22 @@ class RuoyiDirectoryClient:
                 {"pageNum": page, "pageSize": page_size, "userName": keyword, "nickName": keyword},
             )
             rows = _extract_payload_list(payload)
-            items = [
-                {
-                    "type": "user",
-                    "id": str(row.get("userId") or row.get("user_id") or ""),
-                    "label": str(row.get("nickName") or row.get("userName") or row.get("user_id") or ""),
-                    "description": str(row.get("userName") or ""),
-                    "raw": dict(row),
-                }
-                for row in rows
-                if isinstance(row, Mapping) and (row.get("userId") or row.get("user_id"))
-            ]
+            items = []
+            for row in rows:
+                if not isinstance(row, Mapping) or not (row.get("userId") or row.get("user_id")):
+                    continue
+                department_id, department_name = _user_department_values(row)
+                items.append(
+                    {
+                        "type": "user",
+                        "id": str(row.get("userId") or row.get("user_id") or ""),
+                        "label": str(row.get("nickName") or row.get("userName") or row.get("user_id") or ""),
+                        "description": str(row.get("userName") or ""),
+                        "department_id": department_id,
+                        "department_name": department_name,
+                        "raw": dict(row),
+                    }
+                )
         elif target_type == "role":
             payload = self.get("/system/role/list", token, {"pageNum": page, "pageSize": page_size, "roleName": keyword})
             rows = _extract_payload_list(payload)

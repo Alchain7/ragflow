@@ -1160,6 +1160,56 @@ def _stream_metadata(event: Mapping[str, Any], current: dict[str, Any]) -> None:
             current[key] = str(value)
 
 
+def _safe_progress_node_name(event: Mapping[str, Any]) -> str:
+    data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
+    value = (
+        data.get("title")
+        or data.get("node_name")
+        or event.get("node_name")
+        or ""
+    )
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:80]
+
+
+def _stream_progress(
+    event_name: str,
+    event: Mapping[str, Any],
+) -> dict[str, str] | None:
+    if event_name in {"message_start", "workflow_started"}:
+        return {
+            "stage": "accepted",
+            "message": "Agent 已接收请求",
+            "upstream_event": event_name,
+        }
+
+    if event_name == "agent_thought":
+        return {
+            "stage": "running",
+            "message": "Agent 正在分析并调用工具",
+            "upstream_event": event_name,
+        }
+
+    if event_name not in {"node_started", "node_finished"}:
+        return None
+
+    node_name = _safe_progress_node_name(event)
+    if event_name == "node_started":
+        message = f"正在执行：{node_name}" if node_name else "Agent 正在执行任务节点"
+    else:
+        message = f"已完成：{node_name}" if node_name else "Agent 已完成一个任务节点"
+
+    progress = {
+        "stage": "running",
+        "message": message,
+        "upstream_event": event_name,
+    }
+    if node_name:
+        progress["node_name"] = node_name
+    return progress
+
+
 def _workflow_stream_answer(event: Mapping[str, Any]) -> tuple[str, str]:
     data = event.get("data")
     if not isinstance(data, Mapping):
@@ -1196,6 +1246,7 @@ def _iter_app_stream_events(
     emitted_final = False
     observed_events: list[str] = []
     observed_key_sets: set[tuple[str, ...]] = set()
+    last_progress_signature: tuple[str, str, str] | None = None
     try:
         for event in _iter_sse_payloads(response):
             _stream_metadata(event, metadata)
@@ -1204,6 +1255,23 @@ def _iter_app_stream_events(
             observed_key_sets.add(tuple(sorted(str(key) for key in event.keys())))
             if event_name == "error":
                 raise _safe_stream_error(event, operation)
+
+            progress = _stream_progress(event_name, event)
+            if progress:
+                progress_signature = (
+                    progress["stage"],
+                    progress["message"],
+                    progress["upstream_event"],
+                )
+                if progress_signature != last_progress_signature:
+                    last_progress_signature = progress_signature
+                    yield {
+                        **metadata,
+                        "answer": "",
+                        "agent_progress": progress,
+                        "final": False,
+                    }
+
             if event_name == "agent_thought":
                 continue
             if event_name in {"message", "agent_message"}:

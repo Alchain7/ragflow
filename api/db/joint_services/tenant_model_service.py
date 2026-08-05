@@ -22,6 +22,7 @@ from common.constants import ActiveStatusEnum, LLMType, MINERU_DEFAULT_CONFIG, M
 from api.db.services.tenant_llm_service import TenantService
 from api.db.services.tenant_model_provider_service import TenantModelProviderService
 from api.db.services.tenant_model_instance_service import TenantModelInstanceService
+from api.db.services.tenant_model_grant_service import TenantModelGrantService
 from api.db.services.tenant_model_service import TenantModelService
 
 logger = logging.getLogger(__name__)
@@ -179,7 +180,7 @@ def split_model_name(model_name: str):
     return pure_model_name, instance_name, provider_name
 
 
-def get_model_config_from_provider_instance(tenant_id, model_type: str|enum.Enum, model_name: str):
+def _get_model_config_from_provider_instance(tenant_id, model_type: str|enum.Enum, model_name: str):
     pure_model_name, instance_name, provider_name = split_model_name(model_name)
     model_type_val = model_type if isinstance(model_type, str) else model_type.value
     # Builtin embedding model
@@ -259,6 +260,28 @@ def get_model_config_from_provider_instance(tenant_id, model_type: str|enum.Enum
         return model_config
 
 
+def get_model_config_from_provider_instance(tenant_id, model_type: str | enum.Enum, model_name: str):
+    """Resolve an owned model first, then an explicitly shared or unified model."""
+    try:
+        return _get_model_config_from_provider_instance(tenant_id, model_type, model_name)
+    except LookupError as original_error:
+        pure_model_name, instance_name, provider_name = split_model_name(model_name)
+        if provider_name and instance_name:
+            for owner_tenant_id in TenantModelGrantService.find_accessible_owner_tenant_ids(
+                user_id=tenant_id,
+                provider_name=provider_name,
+                instance_name=instance_name,
+                model_name=pure_model_name,
+            ):
+                if owner_tenant_id == tenant_id:
+                    continue
+                try:
+                    return _get_model_config_from_provider_instance(owner_tenant_id, model_type, model_name)
+                except LookupError:
+                    continue
+        raise original_error
+
+
 def _model_type_value(model_type: str | enum.Enum) -> str:
     return model_type if isinstance(model_type, str) else model_type.value
 
@@ -336,22 +359,53 @@ def _platform_config_model_ids(config, model_type_val):
     return model_ids
 
 
+def _platform_config_owner_ids(config, model_type_val, model_id):
+    owner_ids = []
+    models = (config or {}).get("models") or {}
+    entries = models.get(model_type_val) or [] if isinstance(models, dict) else []
+    if isinstance(entries, (str, dict)):
+        entries = [entries]
+    for entry in entries if isinstance(entries, list) else []:
+        if _model_id_from_platform_entry(entry) != model_id:
+            continue
+        owner_id = entry.get("tenant_id") if isinstance(entry, dict) else None
+        owner_id = owner_id or (config or {}).get("tenant_id")
+        if owner_id and owner_id not in owner_ids:
+            owner_ids.append(owner_id)
+    legacy_owner_id = (config or {}).get("tenant_id")
+    if not owner_ids and legacy_owner_id and model_id in _platform_config_model_ids(config, model_type_val):
+        owner_ids.append(legacy_owner_id)
+    return owner_ids
+
+
 def get_model_config_from_provider_instance_with_fallback(tenant_id, model_type: str | enum.Enum, model_name: str):
     try:
         return tenant_id, get_model_config_from_provider_instance(tenant_id, model_type, model_name)
     except LookupError as original_error:
+        pure_model_name, instance_name, provider_name = split_model_name(model_name)
+        if provider_name and instance_name:
+            for owner_tenant_id in TenantModelGrantService.find_accessible_owner_tenant_ids(
+                user_id=tenant_id,
+                provider_name=provider_name,
+                instance_name=instance_name,
+                model_name=pure_model_name,
+            ):
+                if owner_tenant_id == tenant_id:
+                    continue
+                try:
+                    return owner_tenant_id, get_model_config_from_provider_instance(owner_tenant_id, model_type, model_name)
+                except LookupError:
+                    continue
+
         config = _load_platform_model_config()
-        platform_tenant_id = (config or {}).get("tenant_id")
         model_type_val = _model_type_value(model_type)
-        if (
-            platform_tenant_id
-            and platform_tenant_id != tenant_id
-            and model_name in _platform_config_model_ids(config, model_type_val)
-        ):
+        for platform_tenant_id in _platform_config_owner_ids(config, model_type_val, model_name):
+            if platform_tenant_id == tenant_id:
+                continue
             try:
                 return platform_tenant_id, get_model_config_from_provider_instance(platform_tenant_id, model_type, model_name)
             except LookupError:
-                pass
+                continue
         raise original_error
 
 
