@@ -80,7 +80,7 @@ export default function Dataset() {
 
   useEffect(() => {
     checkValue(filters);
-  }, [filters]);
+  }, [checkValue, filters]);
 
   const { rowSelection, rowSelectionIsEmpty, setRowSelection, selectedCount } =
     useRowSelection();
@@ -246,7 +246,6 @@ export default function Dataset() {
             hideModal={hideDocumentUploadModal}
             onOk={onDocumentUploadOk}
             loading={documentUploadLoading}
-            showParseOnCreation
             isTableParser={knowledgeBase?.chunk_method === 'table'}
           ></FileUploadDialog>
         )}

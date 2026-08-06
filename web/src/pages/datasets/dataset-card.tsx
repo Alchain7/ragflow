@@ -19,12 +19,20 @@ export function DatasetCard({
   showDatasetRenameModal,
 }: DatasetCardProps) {
   const { navigateToDataset } = useNavigatePage();
+  const approvalLabel = {
+    pending: '待审批',
+    approved: '已通过',
+    rejected: '已驳回',
+    withdrawn: '已撤回',
+  }[dataset.approval_status || 'approved'];
 
   return (
     <HomeCard
       data={{
         ...dataset,
-        description: `${dataset.document_count} ${t('knowledgeDetails.files')}`,
+        description:
+          dataset.description ||
+          `${dataset.document_count} ${t('knowledgeDetails.files')}`,
       }}
       moreDropdown={
         dataset.readonly ? null : (
@@ -38,11 +46,22 @@ export function DatasetCard({
       }
       sharedBadge={<SharedBadge>{dataset.nickname}</SharedBadge>}
       extra={
-        dataset.category_label ? (
+        <div className="flex flex-wrap gap-1.5">
+          {dataset.category_label && (
+            <Badge variant="secondary" className="w-fit">
+              {dataset.category_label}
+            </Badge>
+          )}
           <Badge variant="secondary" className="w-fit">
-            {dataset.category_label}
+            {approvalLabel}
           </Badge>
-        ) : null
+          <span className="text-xs text-text-secondary self-center">
+            创建人：{dataset.nickname || dataset.creator_name || '-'}
+          </span>
+          <span className="text-xs text-text-secondary self-center">
+            向量模型：{dataset.embedding_model || '-'}
+          </span>
+        </div>
       }
       onClick={navigateToDataset(dataset.id)}
     />

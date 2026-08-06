@@ -275,6 +275,42 @@ export const getKbAcl = (datasetId: string) =>
 export const updateKbAcl = (datasetId: string, items: IKnowledgeAclItem[]) =>
   request.put(api.kbAcl(datasetId), { data: { items } });
 
+export const getKnowledgebaseApprovalAccess = () =>
+  request.get(api.kbApprovalAccess);
+
+export const getKnowledgebaseApprovalReviewers = () =>
+  request.get(api.kbApprovalReviewers);
+
+export const saveKnowledgebaseApprovalReviewers = (
+  items: Record<string, any>[],
+) => request.put(api.kbApprovalReviewers, { data: { items } });
+
+export const listKnowledgebaseApprovalRequests = (
+  params?: Record<string, any>,
+) => request.get(api.kbApprovalRequests, { params });
+
+export const listMyKnowledgebaseApprovalSubmissions = (
+  params?: Record<string, any>,
+) => request.get(api.kbApprovalMySubmissions, { params });
+
+export const decideKnowledgebaseApprovalRequest = (
+  requestId: string,
+  approved: boolean,
+  reason = '',
+) =>
+  request.post(
+    approved
+      ? api.kbApprovalApprove(requestId)
+      : api.kbApprovalReject(requestId),
+    { data: { reason } },
+  );
+
+export const withdrawKnowledgebaseApprovalRequest = (requestId: string) =>
+  request.post(api.kbApprovalWithdraw(requestId));
+
+export const resubmitKnowledgebaseApprovalRequest = (requestId: string) =>
+  request.post(api.kbApprovalResubmit(requestId));
+
 export const runIndex = (datasetId: string, indexType: string) =>
   request.post(api.runIndex(datasetId, indexType));
 

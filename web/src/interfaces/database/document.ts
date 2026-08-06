@@ -5,6 +5,10 @@ export interface IDocumentInfo {
   create_date: string;
   create_time: number;
   created_by: string;
+  department_id?: string;
+  department_name?: string;
+  approval_status?: 'pending' | 'approved' | 'rejected' | 'withdrawn';
+  approval_request_id?: string;
   nickname: string;
   id: string;
   dataset_id: string;

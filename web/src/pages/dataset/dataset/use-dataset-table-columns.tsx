@@ -143,6 +143,29 @@ export function useDatasetTableColumns({
         </time>
       ),
     },
+    {
+      accessorKey: 'nickname',
+      header: '上传人',
+      cell: ({ row }) => row.original.nickname || '-',
+    },
+    {
+      accessorKey: 'department_name',
+      header: '上传部门',
+      cell: ({ row }) => row.original.department_name || '-',
+    },
+    {
+      accessorKey: 'approval_status',
+      header: '审批状态',
+      cell: ({ row }) => {
+        const labels: Record<string, string> = {
+          pending: '待审批',
+          approved: '已通过',
+          rejected: '已驳回',
+          withdrawn: '已撤回',
+        };
+        return labels[row.original.approval_status || 'approved'];
+      },
+    },
     /*
     {
       accessorKey: 'source_from',
@@ -172,9 +195,12 @@ export function useDatasetTableColumns({
       header: t('enabled'),
       cell: ({ row }) => {
         const id = row.original.id;
+        const canModify =
+          !readonly &&
+          (row.original.approval_status || 'approved') === 'approved';
         return (
           <Switch
-            disabled={readonly}
+            disabled={!canModify}
             checked={row.getValue('status') === '1'}
             onCheckedChange={(e) => {
               setDocumentStatus({
@@ -199,11 +225,14 @@ export function useDatasetTableColumns({
       header: t('metadata.metadata'),
       cell: ({ row }) => {
         const length = Object.keys(row.getValue('meta_fields') || {}).length;
+        const canModify =
+          !readonly &&
+          (row.original.approval_status || 'approved') === 'approved';
         return (
           <Button
             variant="static"
             size="auto"
-            disabled={readonly}
+            disabled={!canModify}
             onClick={() => {
               showManageMetadataModal({
                 // metadata: util.JSONToMetaDataTableData(
@@ -246,7 +275,10 @@ export function useDatasetTableColumns({
       header: t('Parse'),
       // meta: { cellClassName: 'min-w-[20vw]' },
       cell: ({ row }) => {
-        return readonly ? (
+        const canParse =
+          !readonly &&
+          (row.original.approval_status || 'approved') === 'approved';
+        return !canParse ? (
           <span className="text-text-secondary">{row.original.run}</span>
         ) : (
           <ParseDropdownButton
@@ -260,7 +292,10 @@ export function useDatasetTableColumns({
       id: 'run-status',
       header: '',
       cell: ({ row }) => {
-        if (readonly) {
+        if (
+          readonly ||
+          (row.original.approval_status || 'approved') !== 'approved'
+        ) {
           return null;
         }
         return (

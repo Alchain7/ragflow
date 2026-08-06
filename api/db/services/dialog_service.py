@@ -752,7 +752,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             normal_role_unavailable = effective["unavailable"]
         if not effective_kb_ids and not use_web_search:
             yield {
-                "answer": "**ERROR**: The selected knowledge base is waiting for normal-role synchronization.",
+                "answer": "**ERROR**: 当前账号无法使用所选知识库的 Embedding 模型，请联系知识库所有者改用统一平台模型重新解析后再分享。",
                 "reference": {"unavailable_datasets": normal_role_unavailable},
                 "final": True,
             }
@@ -1833,7 +1833,7 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
             doc_ids = KnowledgebaseNormalRoleSyncService.map_document_ids(doc_ids, effective["mapping"])
     if not kb_ids:
         yield {
-            "answer": "**ERROR**: The selected knowledge base is waiting for normal-role synchronization.",
+            "answer": "**ERROR**: 当前账号无法使用所选知识库的 Embedding 模型，请联系知识库所有者改用统一平台模型重新解析后再分享。",
             "reference": {},
             "final": True,
         }

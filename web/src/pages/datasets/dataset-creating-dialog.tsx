@@ -18,6 +18,7 @@ import {
   FormMessage,
 } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { FormLayout } from '@/constants/form';
 import { ParseType } from '@/constants/knowledge';
 import { useFetchDefaultModelDictionary } from '@/hooks/use-llm-request';
@@ -58,6 +59,7 @@ export function InputForm({ onOk }: IModalProps<any>) {
         })
         .trim(),
       category: z.string().optional(),
+      description: z.string().max(1000).optional(),
       [ChunkMethodName]: z.string().optional(),
       pipeline_id: z.string().optional(),
     })
@@ -91,6 +93,7 @@ export function InputForm({ onOk }: IModalProps<any>) {
       [ChunkMethodName]: '',
       embedding_model: defaultModelDictionary?.embd_id,
       category: '',
+      description: '',
     },
   });
 
@@ -135,6 +138,25 @@ export function InputForm({ onOk }: IModalProps<any>) {
               <FormControl>
                 <Input
                   placeholder={t('knowledgeList.namePlaceholder')}
+                  {...field}
+                />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+
+        <FormField
+          control={form.control}
+          name="description"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>知识库描述</FormLabel>
+              <FormControl>
+                <Textarea
+                  rows={3}
+                  maxLength={1000}
+                  placeholder="请输入知识库用途、适用范围等说明"
                   {...field}
                 />
               </FormControl>

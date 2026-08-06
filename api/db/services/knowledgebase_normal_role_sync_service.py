@@ -134,6 +134,41 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
             return False, []
         return True, list(result.get("models") or [])
 
+    @staticmethod
+    def _effective_embedding_model_ids(user) -> set[str]:
+        from api.apps.services import model_config_service
+
+        try:
+            success, result = model_config_service.list_models_for_scope(
+                user,
+                model_config_service.SCOPE_EFFECTIVE,
+                LLMType.EMBEDDING,
+            )
+        except Exception:
+            logging.exception(
+                "Unable to resolve effective embedding models: user_id=%s",
+                getattr(user, "id", ""),
+            )
+            return set()
+        if not success:
+            return set()
+        return {
+            str(model.get("model_id") or "").strip()
+            for model in result.get("models") or []
+            if str(model.get("model_id") or "").strip()
+        }
+
+    @classmethod
+    def user_can_access_embedding(cls, kb, user) -> bool:
+        user_id = str(getattr(user, "id", "") or "").strip()
+        if user_id and user_id == str(getattr(kb, "tenant_id", "") or "").strip():
+            return True
+        embedding_model = str(getattr(kb, "embd_id", "") or "").strip()
+        return bool(
+            embedding_model
+            and embedding_model in cls._effective_embedding_model_ids(user)
+        )
+
     @classmethod
     def _is_platform_embedding(cls, kb, user) -> tuple[bool, list[dict]]:
         success, models = cls._platform_embedding_models(user)
@@ -441,10 +476,6 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
     @classmethod
     def resolve_effective_dataset_ids(cls, source_kb_ids: list[str], user) -> dict:
         source_kb_ids = list(dict.fromkeys(str(kb_id) for kb_id in source_kb_ids if kb_id))
-        if not cls._is_normal_role_user(user):
-            return {"dataset_ids": source_kb_ids, "mapping": {kb_id: kb_id for kb_id in source_kb_ids}, "unavailable": []}
-        success, models = cls._platform_embedding_models(user)
-        platform_model_ids = {str(model.get("model_id") or "") for model in models} if success else set()
         effective_ids: list[str] = []
         mapping: dict[str, str] = {}
         unavailable: list[dict] = []
@@ -453,16 +484,17 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
             if not exists:
                 unavailable.append({"dataset_id": source_kb_id, "reason": "dataset_not_found"})
                 continue
-            if cls.is_compatibility_dataset(kb) or kb.embd_id in platform_model_ids:
+            if cls.user_can_access_embedding(kb, user):
                 effective_ids.append(source_kb_id)
                 mapping[source_kb_id] = source_kb_id
                 continue
-            sync = cls.refresh_status(source_kb_id)
-            if sync.get("status") == SYNC_READY and sync.get("compatible_kb_id"):
-                effective_ids.append(sync["compatible_kb_id"])
-                mapping[source_kb_id] = sync["compatible_kb_id"]
-            else:
-                unavailable.append({"dataset_id": source_kb_id, "reason": sync.get("status") or "normal_role_sync_required"})
+            unavailable.append(
+                {
+                    "dataset_id": source_kb_id,
+                    "reason": "embedding_model_unavailable",
+                    "embedding_model": str(getattr(kb, "embd_id", "") or ""),
+                }
+            )
         return {"dataset_ids": effective_ids, "mapping": mapping, "unavailable": unavailable}
 
     @classmethod

@@ -40,6 +40,17 @@ export function SideBar({ dataset: data }: PropType) {
         label: t(`knowledgeDetails.subbarFiles`),
         key: Routes.Files,
       },
+    ];
+    const isApproved = (data.approval_status || 'approved') === 'approved';
+
+    // Pending and rejected knowledge bases are deliberately limited to their
+    // file list. They cannot be parsed, retrieved, or configured before
+    // approval, so exposing the related pages would lead to dead-end actions.
+    if (!isApproved) {
+      return list;
+    }
+
+    list.push(
       {
         icon: <LucideTextSearch className="size-[1em]" />,
         label: t(`knowledgeDetails.testing`),
@@ -55,7 +66,7 @@ export function SideBar({ dataset: data }: PropType) {
         label: t(`knowledgeDetails.configuration`),
         key: Routes.DataSetSetting,
       },
-    ];
+    );
 
     if (!isEmpty(routerData?.graph)) {
       list.push({
@@ -66,7 +77,7 @@ export function SideBar({ dataset: data }: PropType) {
     }
 
     return list;
-  }, [t, routerData]);
+  }, [data.approval_status, routerData, t]);
 
   return (
     <aside className="flex flex-col w-64 relative">

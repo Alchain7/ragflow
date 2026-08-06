@@ -439,7 +439,14 @@ def _personal_default_models(user):
         return False, result
     tenant_id = getattr(user, "id", "")
     return True, {
-        "models": [_annotate_default_model(model, SCOPE_PERSONAL, tenant_id=tenant_id) for model in result.get("models", [])],
+        "models": [
+            _annotate_default_model(
+                model,
+                SCOPE_PERSONAL,
+                tenant_id=model.get("tenant_id") or tenant_id,
+            )
+            for model in result.get("models", [])
+        ],
         "tenant_id": tenant_id,
     }
 

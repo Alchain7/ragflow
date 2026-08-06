@@ -13,16 +13,17 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
-import os
 import logging
+import os
 
-from api.db.joint_services.tenant_model_service import ensure_mineru_from_env, ensure_paddleocr_from_env, ensure_opendataloader_from_env
-from common.constants import ActiveStatusEnum, LLMType
-from common.settings import FACTORY_LLM_INFOS
-from api.db.services.tenant_model_provider_service import TenantModelProviderService
+from api.db.joint_services.tenant_model_service import ensure_mineru_from_env, ensure_opendataloader_from_env, ensure_paddleocr_from_env
+from api.db.services.tenant_model_grant_service import TenantModelGrantService
 from api.db.services.tenant_model_instance_service import TenantModelInstanceService
+from api.db.services.tenant_model_provider_service import TenantModelProviderService
 from api.db.services.tenant_model_service import TenantModelService
 from api.db.services.user_service import TenantService
+from common.constants import ActiveStatusEnum, LLMType
+from common.settings import FACTORY_LLM_INFOS
 
 # Mapping from model_type string to Tenant model field name
 MODEL_TYPE_TO_FIELD = {
@@ -167,6 +168,50 @@ def _get_model_info(tenant_id: str, default_model: str, model_type: str):
     }
 
 
+def _shared_model_owner_ids(
+    tenant_id: str,
+    model_provider: str,
+    model_instance: str,
+    model_name: str,
+) -> list[str]:
+    return [
+        owner_tenant_id
+        for owner_tenant_id in TenantModelGrantService.find_accessible_owner_tenant_ids(
+            user_id=tenant_id,
+            provider_name=model_provider,
+            instance_name=model_instance,
+            model_name=model_name,
+        )
+        if owner_tenant_id and owner_tenant_id != tenant_id
+    ]
+
+
+def _get_accessible_model_info(tenant_id: str, default_model: str, model_type: str):
+    model_info = _get_model_info(tenant_id, default_model, model_type)
+    if model_info:
+        return {**model_info, "tenant_id": tenant_id}
+
+    parts = str(default_model or "").split("@")
+    if len(parts) == 3:
+        model_name, model_instance, model_provider = parts
+    elif len(parts) == 2:
+        model_name, model_provider = parts
+        model_instance = "default"
+    else:
+        return None
+
+    for owner_tenant_id in _shared_model_owner_ids(
+        tenant_id,
+        model_provider,
+        model_instance,
+        model_name,
+    ):
+        model_info = _get_model_info(owner_tenant_id, default_model, model_type)
+        if model_info:
+            return {**model_info, "tenant_id": owner_tenant_id}
+    return None
+
+
 def _check_model_available(tenant_id: str, provider_name: str, instance_name: str, model_name: str, model_type: str):
     """
     Validate that a model is available for the tenant:
@@ -251,7 +296,7 @@ def list_tenant_default_models(tenant_id: str):
         default_model = getattr(tenant, field_name, None)
         if not default_model:
             continue
-        model_info = _get_model_info(tenant_id, default_model, model_type)
+        model_info = _get_accessible_model_info(tenant_id, default_model, model_type)
         if model_info:
             models.append(model_info)
 
@@ -287,6 +332,23 @@ def set_tenant_default_models(tenant_id: str, model_provider: str, model_instanc
     elif model_provider and model_instance and model_name:
         # Validate and set the default model
         success, msg = _check_model_available(tenant_id, model_provider, model_instance, model_name, model_type)
+        if not success:
+            for owner_tenant_id in _shared_model_owner_ids(
+                tenant_id,
+                model_provider,
+                model_instance,
+                model_name,
+            ):
+                success, owner_message = _check_model_available(
+                    owner_tenant_id,
+                    model_provider,
+                    model_instance,
+                    model_name,
+                    model_type,
+                )
+                if success:
+                    break
+                msg = owner_message
         if not success:
             return False, msg
         default_model = f"{model_name}@{model_instance}@{model_provider}"

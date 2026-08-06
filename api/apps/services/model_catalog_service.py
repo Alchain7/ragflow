@@ -64,15 +64,20 @@ def _owner_ids_for_category(user, category: str) -> list[str]:
     if category in {"created", "shared_by_me"}:
         return [user_id] if user_id else []
     if category == "all":
-        if not is_admin(user):
-            raise PermissionError("Only admin can view all models")
-        return list(
-            dict.fromkeys(
-                row.tenant_id
-                for row in TenantModelProvider.select(TenantModelProvider.tenant_id)
-                if row.tenant_id
+        if is_admin(user):
+            return list(
+                dict.fromkeys(
+                    row.tenant_id
+                    for row in TenantModelProvider.select(TenantModelProvider.tenant_id)
+                    if row.tenant_id
+                )
             )
-        )
+        incoming_owner_ids = [
+            row.owner_tenant_id
+            for row in TenantModelGrantService.list_incoming_for_user(user_id)
+            if row.owner_tenant_id
+        ]
+        return list(dict.fromkeys(([user_id] if user_id else []) + incoming_owner_ids))
     if category == "unified":
         if not is_admin(user):
             raise PermissionError("Only admin can view unified model candidates")
@@ -82,6 +87,10 @@ def _owner_ids_for_category(user, category: str) -> list[str]:
 
 def _model_key(owner_tenant_id: str, provider_id: str, instance_id: str, model_name: str):
     return owner_tenant_id, provider_id, instance_id, model_name
+
+
+def _is_visible_in_all_category(user, current_user_id: str, owner_id: str, key, incoming_keys: set) -> bool:
+    return is_admin(user) or owner_id == current_user_id or key in incoming_keys
 
 
 def list_model_catalog(user, category: str = "created", keyword: str = ""):
@@ -146,6 +155,14 @@ def list_model_catalog(user, category: str = "created", keyword: str = ""):
             if category == "shared_with_me" and key not in incoming_keys:
                 continue
             if category == "unified" and key not in unified_keys:
+                continue
+            if category == "all" and not _is_visible_in_all_category(
+                user,
+                current_user_id,
+                owner_id,
+                key,
+                incoming_keys,
+            ):
                 continue
 
             instance = instance_map.get(model.get("instance_id"))

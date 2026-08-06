@@ -9,20 +9,31 @@ import {
   useFetchKnowledgeCategories,
   useFetchNextKnowledgeListByPage,
 } from '@/hooks/use-knowledge-request';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { pick } from 'lodash';
-import { Plus } from 'lucide-react';
-import { useCallback, useEffect, useMemo } from 'react';
+import { ClipboardCheck, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router';
 import { DatasetCard } from './dataset-card';
 import { DatasetCreatingDialog } from './dataset-creating-dialog';
 import { useSaveKnowledge } from './hooks';
+import { KnowledgebaseApprovalDialog } from './knowledgebase-approval-dialog';
 import { useRenameDataset } from './use-rename-dataset';
 import { useSelectOwners } from './use-select-owners';
 
 export default function Datasets() {
   const { t } = useTranslation();
+  const [approvalDialogOpen, setApprovalDialogOpen] = useState(false);
+  const { data: approvalAccess } = useQuery({
+    queryKey: ['knowledgebase-approval-access'],
+    queryFn: async () => {
+      const { getKnowledgebaseApprovalAccess } =
+        await import('@/services/knowledge-service');
+      const response = await getKnowledgebaseApprovalAccess();
+      return response.data?.data || {};
+    },
+  });
   const {
     visible,
     hideModal,
@@ -103,6 +114,13 @@ export default function Datasets() {
               onChange={handleFilterSubmit}
               icon={'datasets'}
             >
+              <Button
+                variant="outline"
+                onClick={() => setApprovalDialogOpen(true)}
+              >
+                <ClipboardCheck className="size-[1em]" />
+                审批
+              </Button>
               <Button onClick={showModal}>
                 <Plus className="size-[1em]" />
                 {t('knowledgeList.createKnowledgeBase')}
@@ -172,6 +190,12 @@ export default function Datasets() {
           loading={datasetRenameLoading}
         ></RenameDialog>
       )}
+      <KnowledgebaseApprovalDialog
+        open={approvalDialogOpen}
+        onOpenChange={setApprovalDialogOpen}
+        canManage={!!approvalAccess?.can_manage}
+        canReview={!!approvalAccess?.can_review}
+      />
     </>
   );
 }

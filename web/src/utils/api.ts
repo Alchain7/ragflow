@@ -112,6 +112,19 @@ export default {
   kbCategories: `${restAPIv1}/datasets/categories`,
   kbShareOptions: `${restAPIv1}/datasets/share/options`,
   kbAcl: (datasetId: string) => `${restAPIv1}/datasets/${datasetId}/acl`,
+  kbApprovalAccess: `${restAPIv1}/datasets/approval/access`,
+  kbApprovalConfigAdmins: `${restAPIv1}/datasets/approval/config-admins`,
+  kbApprovalReviewers: `${restAPIv1}/datasets/approval/reviewers`,
+  kbApprovalRequests: `${restAPIv1}/datasets/approval/requests`,
+  kbApprovalMySubmissions: `${restAPIv1}/datasets/approval/my-submissions`,
+  kbApprovalApprove: (requestId: string) =>
+    `${restAPIv1}/datasets/approval/requests/${requestId}/approve`,
+  kbApprovalReject: (requestId: string) =>
+    `${restAPIv1}/datasets/approval/requests/${requestId}/reject`,
+  kbApprovalWithdraw: (requestId: string) =>
+    `${restAPIv1}/datasets/approval/requests/${requestId}/withdraw`,
+  kbApprovalResubmit: (requestId: string) =>
+    `${restAPIv1}/datasets/approval/requests/${requestId}/resubmit`,
   getKnowledgeGraph: (knowledgeId: string) =>
     `${restAPIv1}/datasets/${knowledgeId}/graph`,
   knowledgeGraph: (datasetId: string) =>

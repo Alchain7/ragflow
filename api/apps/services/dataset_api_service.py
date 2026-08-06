@@ -21,7 +21,7 @@ import re
 from types import SimpleNamespace
 
 from api.db import TenantPermission
-from api.apps.services import model_config_service
+from api.apps.services import model_catalog_service, model_config_service
 from api.db.joint_services.tenant_model_service import get_model_config_from_provider_instance, get_model_config_from_provider_instance_with_fallback
 from common.constants import LLMType, PAGERANK_FLD
 from common import settings
@@ -277,6 +277,11 @@ async def create_dataset(tenant_id: str, req: dict, user=None, token: str | None
     :param req: dataset creation request
     :return: (success, result) or (success, error_message)
     """
+    category = str(req.get("category") or "").strip()
+    if not category:
+        return False, "知识库分类不能为空"
+    req["category"] = category
+
     # Extract ext field for additional parameters
     ext_fields = req.pop("ext", {})
 
@@ -1170,6 +1175,181 @@ def _validate_dataset_acl_recipients(dataset_id: str, items: list[dict]) -> str:
     return f"以下用户已经拥有相同或更高的知识库权限，无需重复分享：{details}"
 
 
+def _embedding_model_ids_for_user(user) -> set[str]:
+    try:
+        success, result = model_config_service.list_models_for_scope(
+            user,
+            model_config_service.SCOPE_EFFECTIVE,
+            LLMType.EMBEDDING,
+        )
+    except Exception:
+        logging.exception(
+            "Failed to resolve embedding models for knowledgebase share recipient: user_id=%s",
+            getattr(user, "id", ""),
+        )
+        return set()
+    if not success:
+        return set()
+    return {
+        str(model.get("model_id") or "").strip()
+        for model in result.get("models") or []
+        if str(model.get("model_id") or "").strip()
+    }
+
+
+def _platform_embedding_recommendations(user) -> list[dict]:
+    try:
+        success, result = model_config_service.list_platform_models(user, LLMType.EMBEDDING)
+    except Exception:
+        logging.exception("Failed to load platform embedding recommendations")
+        return []
+    if not success:
+        return []
+    recommendations = []
+    seen = set()
+    for model in result.get("models") or []:
+        model_id = str(model.get("model_id") or "").strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        recommendations.append(
+            {
+                "model_id": model_id,
+                "name": str(model.get("name") or model.get("model_name") or model_id).strip(),
+            }
+        )
+    return recommendations
+
+
+def _knowledge_share_embedding_error(dataset_id: str, items: list[dict], actor) -> dict | None:
+    exists, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not exists:
+        return {
+            "code": "KNOWLEDGE_NOT_FOUND",
+            "message": f"知识库不存在：{dataset_id}",
+        }
+
+    embedding_model = str(getattr(kb, "embd_id", "") or "").strip()
+    if not embedding_model or not items:
+        return None
+
+    recommendations = _platform_embedding_recommendations(actor)
+    recommendation_ids = {item["model_id"] for item in recommendations}
+    if embedding_model in recommendation_ids or model_catalog_service.find_unified_model_owners(
+        embedding_model,
+        "embedding",
+    ):
+        parsed, _ = KnowledgebaseService.is_parsed_done(dataset_id)
+        if parsed:
+            return None
+        return {
+            "code": "KNOWLEDGE_REPARSE_REQUIRED",
+            "message": "无法完成分享。知识库中仍有文件未完成解析，请等待全部文件解析完成后再分享。",
+            "embedding_model": embedding_model,
+            "missing_recipients": [],
+            "recommended_models": recommendations,
+        }
+
+    normalized_items = [
+        KnowledgebaseAclService.normalize_item(
+            item,
+            kb_id=dataset_id,
+            created_by=str(getattr(kb, "tenant_id", "") or ""),
+        )
+        for item in items or []
+    ]
+    missing_recipients = []
+    matched_user_ids = set()
+    users = list(_get_local_synced_users() or [])
+
+    for item in normalized_items:
+        target_type = item["target_type"]
+        target_name = item.get("target_name") or item["target_id"]
+        if target_type in {"dept", "role"}:
+            missing_recipients.append(
+                {
+                    "target_type": target_type,
+                    "target_id": item["target_id"],
+                    "target_name": target_name,
+                    "reason": "部门或角色成员可能变化，只能分享使用统一平台模型解析的知识库",
+                }
+            )
+            continue
+
+        matched_users = [
+            user
+            for user in users
+            if KnowledgebaseAclService.row_matches_subject(
+                SimpleNamespace(**item),
+                KnowledgebaseAclService.build_subject(user),
+            )
+        ]
+        if not matched_users:
+            missing_recipients.append(
+                {
+                    "target_type": target_type,
+                    "target_id": item["target_id"],
+                    "target_name": target_name,
+                    "reason": "用户尚未同步到知识库平台，无法确认其模型权限",
+                }
+            )
+            continue
+
+        for user in matched_users:
+            user_id = str(getattr(user, "id", "") or "").strip()
+            if not user_id or user_id in matched_user_ids or user_id == str(getattr(kb, "tenant_id", "") or ""):
+                continue
+            matched_user_ids.add(user_id)
+            if embedding_model in _embedding_model_ids_for_user(user):
+                continue
+            missing_recipients.append(
+                {
+                    "target_type": "user",
+                    "target_id": str(getattr(user, "ruoyi_user_id", "") or user_id),
+                    "target_name": str(
+                        getattr(user, "nickname", "")
+                        or getattr(user, "name", "")
+                        or getattr(user, "id_card", "")
+                        or target_name
+                    ),
+                    "reason": "无法使用当前知识库的 Embedding 模型",
+                }
+            )
+
+    if not missing_recipients:
+        parsed, _ = KnowledgebaseService.is_parsed_done(dataset_id)
+        if parsed:
+            return None
+        return {
+            "code": "KNOWLEDGE_REPARSE_REQUIRED",
+            "message": "无法完成分享。知识库中仍有文件未完成解析，请等待全部文件解析完成后再分享。",
+            "embedding_model": embedding_model,
+            "missing_recipients": [],
+            "recommended_models": recommendations,
+        }
+
+    names = [item["target_name"] for item in missing_recipients]
+    visible_names = "、".join(names[:8])
+    if len(names) > 8:
+        visible_names += f" 等 {len(names)} 个对象"
+    if recommendations:
+        recommended_text = "、".join(item["name"] for item in recommendations[:5])
+        recommendation_message = f"推荐统一平台模型：{recommended_text}。"
+    else:
+        recommendation_message = "当前尚未配置统一平台 Embedding 模型，请联系管理员配置。"
+    return {
+        "code": "KNOWLEDGE_EMBEDDING_ACCESS_REQUIRED",
+        "message": (
+            f"无法完成分享。{visible_names}无法使用当前知识库的 Embedding 模型“{embedding_model}”。"
+            "请先使用所有人均可访问的统一平台 Embedding 模型重新解析知识库，解析完成后再分享。"
+            f"{recommendation_message}"
+        ),
+        "embedding_model": embedding_model,
+        "missing_recipients": missing_recipients,
+        "recommended_models": recommendations,
+    }
+
+
 def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict], normal_role_sync: dict | None = None):
     if not _can_manage_dataset_acl(dataset_id, tenant_id):
         return False, f"User '{tenant_id}' lacks permission for dataset '{dataset_id}'"
@@ -1179,35 +1359,12 @@ def update_dataset_acl(dataset_id: str, tenant_id: str, items: list[dict], norma
     if validation_error:
         return False, validation_error
     ok, user = UserService.get_by_id(tenant_id)
-    source_exists, _ = KnowledgebaseService.get_by_id(dataset_id)
-    precheck = None
-    if source_exists and ok and user:
-        try:
-            precheck = KnowledgebaseNormalRoleSyncService.preview(dataset_id, user, items or [])
-        except ValueError as exc:
-            return False, str(exc)
-        if precheck["requires_confirmation"] and not normal_role_sync:
-            return False, {
-                "code": "NORMAL_ROLE_COMPAT_SYNC_REQUIRED",
-                "precheck": precheck,
-            }
-    saved_items = KnowledgebaseAclService.replace_by_kb_id(dataset_id, items or [], tenant_id)
-    if precheck:
-        try:
-            KnowledgebaseNormalRoleSyncService.set_shared_with_normal_role(
-                dataset_id,
-                user,
-                precheck["contains_normal_role"],
-            )
-        except ValueError as exc:
-            return False, str(exc)
-    if precheck and precheck["sync_required"] and normal_role_sync:
-        try:
-            status = KnowledgebaseNormalRoleSyncService.start_sync(dataset_id, user, normal_role_sync)
-        except ValueError as exc:
-            return False, str(exc)
-        return True, {"items": saved_items, "normal_role_sync": status}
-    return True, saved_items
+    if not ok or not user:
+        return False, "当前用户不存在"
+    embedding_error = _knowledge_share_embedding_error(dataset_id, items or [], user)
+    if embedding_error:
+        return False, embedding_error
+    return True, KnowledgebaseAclService.replace_by_kb_id(dataset_id, items or [], tenant_id)
 
 
 def preview_normal_role_sync(dataset_id: str, tenant_id: str, items: list[dict]):

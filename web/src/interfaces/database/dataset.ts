@@ -21,6 +21,7 @@ export interface IDataset {
   create_date: string;
   create_time: number;
   created_by: string;
+  creator_name?: string;
   department_id?: string;
   department_name?: string;
   description?: string;
@@ -53,6 +54,8 @@ export interface IDataset {
   connectors: IConnector[];
   is_owner?: boolean;
   readonly?: boolean;
+  approval_status?: 'pending' | 'approved' | 'rejected' | 'withdrawn';
+  approval_request_id?: string;
 }
 
 export interface IKnowledgeCategory {
@@ -148,6 +151,8 @@ export interface IKnowledgeFile {
   created_by: string;
   department_id?: string;
   department_name?: string;
+  approval_status?: 'pending' | 'approved' | 'rejected' | 'withdrawn';
+  approval_request_id?: string;
   id: string;
   kb_id: string;
   location: string;

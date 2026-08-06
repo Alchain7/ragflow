@@ -23,6 +23,7 @@ from common.constants import RetCode
 from api.apps import login_required, current_user
 from api.utils.api_utils import (
     add_tenant_id_to_kwargs,
+    construct_json_result,
     get_error_argument_result,
     get_error_data_result,
     get_integration_error_result,
@@ -148,12 +149,37 @@ def list_approval_config_admins():
 @manager.route("/datasets/approval/access", methods=["GET"])  # noqa: F821
 @login_required
 def get_approval_access():
+    user = _current_user_object()
+    can_review = KnowledgebaseApprovalService.has_review_permission(user)
     return get_result(
         data={
-            "can_manage": KnowledgebaseApprovalService.has_config_permission(current_user),
-            "can_review": KnowledgebaseApprovalService.has_review_permission(current_user),
+            "can_manage": KnowledgebaseApprovalService.has_config_permission(user),
+            "can_review": can_review,
+            "default_tab": KnowledgebaseApprovalService.default_tab(user),
+            "pending_count": KnowledgebaseApprovalService.pending_count(
+                user,
+                _current_ruoyi_token(),
+            )
+            if can_review
+            else 0,
         }
     )
+
+
+@manager.route("/datasets/approval/directory", methods=["GET"])  # noqa: F821
+@login_required
+def get_approval_configuration_directory():
+    if not KnowledgebaseApprovalService.has_config_permission(current_user):
+        return _approval_configuration_forbidden()
+    try:
+        return get_result(
+            data=KnowledgebaseApprovalService.get_configuration_directory(
+                _current_user_object(),
+                _current_ruoyi_token(),
+            )
+        )
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
 
 
 @manager.route("/datasets/approval/reviewers", methods=["GET"])  # noqa: F821
@@ -161,12 +187,18 @@ def get_approval_access():
 def list_approval_reviewers():
     if not KnowledgebaseApprovalService.has_config_permission(current_user):
         return _approval_configuration_forbidden()
-    return get_result(
-        data={
-            "items": KnowledgebaseApprovalService.list_reviewer_configs(),
-            "config_admins": KnowledgebaseApprovalService.list_config_admins(),
-        }
-    )
+    try:
+        return get_result(
+            data={
+                "items": KnowledgebaseApprovalService.list_reviewer_configs(
+                    _current_user_object(),
+                    _current_ruoyi_token(),
+                ),
+                "config_admins": KnowledgebaseApprovalService.list_config_admins(),
+            }
+        )
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
 
 
 @manager.route("/datasets/approval/reviewers", methods=["PUT"])  # noqa: F821
@@ -183,8 +215,14 @@ async def replace_approval_reviewers():
             KnowledgebaseApprovalService.replace_reviewers,
             items,
             _current_user_object(),
+            _current_ruoyi_token(),
         )
         return get_result(data={"items": result})
+    except PermissionError as exc:
+        return get_error_data_result(
+            message=str(exc),
+            code=RetCode.AUTHENTICATION_ERROR,
+        )
     except ValueError as exc:
         return get_error_argument_result(str(exc))
     except Exception as exc:
@@ -411,6 +449,7 @@ async def create(tenant_id: str = None):
           type: object
           required:
             - name
+            - category
           properties:
             name:
               type: string
@@ -421,6 +460,9 @@ async def create(tenant_id: str = None):
             description:
               type: string
               description: Optional dataset description.
+            category:
+              type: string
+              description: 知识库分类（必填），传入知识库分类字典接口返回的字典值。
             embedding_model:
               type: string
               description: Optional embedding model name; if omitted, the tenant's default embedding model is used.
@@ -798,6 +840,12 @@ async def update_dataset_acl(tenant_id, dataset_id):
         success, result = dataset_api_service.update_dataset_acl(dataset_id, tenant_id, items, normal_role_sync)
         if success:
             return get_result(data=result)
+        if isinstance(result, dict):
+            return construct_json_result(
+                code=RetCode.DATA_ERROR,
+                message=result.get("message") or "无法保存知识库分享权限",
+                data=result,
+            )
         return get_error_data_result(message=result)
     except ValueError as e:
         return get_error_argument_result(str(e))
