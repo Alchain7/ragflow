@@ -765,6 +765,7 @@ def list_share_options():
             page_size,
             request.args.get("dataset_id", ""),
             str(getattr(current_user, "id", "") or ""),
+            request.args.get("department_id", ""),
         )
         if success:
             return get_result(data=result)

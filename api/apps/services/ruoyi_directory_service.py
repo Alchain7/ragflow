@@ -294,16 +294,40 @@ class RuoyiDirectoryClient:
         payload = self.get(f"/system/dict/data/type/{dict_type}", token)
         return _normalize_dict_items(_extract_payload_list(payload))
 
-    def search_options(self, target_type: str, token: str, keyword: str = "", page: int = 1, page_size: int = 20) -> dict[str, Any]:
+    def search_options(
+        self,
+        target_type: str,
+        token: str,
+        keyword: str = "",
+        page: int = 1,
+        page_size: int = 20,
+        department_id: str = "",
+    ) -> dict[str, Any]:
         target_type = (target_type or "").strip().lower()
         keyword = (keyword or "").strip()
+        department_id = _clean_department_value(department_id)
+        page = max(int(page or 1), 1)
+        page_size = max(int(page_size or 20), 1)
         if target_type == "user":
-            payload = self.get(
-                "/system/user/list",
-                token,
-                {"pageNum": page, "pageSize": page_size, "userName": keyword, "nickName": keyword},
-            )
-            rows = _extract_payload_list(payload)
+            base_params = {"pageNum": page, "pageSize": page_size}
+            if department_id:
+                base_params["deptId"] = department_id
+
+            # RuoYi combines userName and nickName with AND. Query them
+            # independently so one keyword can match either field.
+            queries = [{**base_params, "userName": keyword}, {**base_params, "nickName": keyword}] if keyword else [base_params]
+            payloads = [self.get("/system/user/list", token, params) for params in queries]
+            rows = []
+            seen_user_ids: set[str] = set()
+            for payload in payloads:
+                for row in _extract_payload_list(payload):
+                    if not isinstance(row, Mapping):
+                        continue
+                    user_id = str(row.get("userId") or row.get("user_id") or "").strip()
+                    if not user_id or user_id in seen_user_ids:
+                        continue
+                    seen_user_ids.add(user_id)
+                    rows.append(row)
             items = []
             for row in rows:
                 if not isinstance(row, Mapping) or not (row.get("userId") or row.get("user_id")):
@@ -320,6 +344,9 @@ class RuoyiDirectoryClient:
                         "raw": dict(row),
                     }
                 )
+            totals = [int(payload.get("total") or 0) for payload in payloads]
+            total = sum(totals) if keyword else (totals[0] if totals else len(items))
+            has_more = any(page * page_size < item_total for item_total in totals)
         elif target_type == "role":
             payload = self.get("/system/role/list", token, {"pageNum": page, "pageSize": page_size, "roleName": keyword})
             rows = _extract_payload_list(payload)
@@ -334,6 +361,8 @@ class RuoyiDirectoryClient:
                 for row in rows
                 if isinstance(row, Mapping) and (row.get("roleKey") or row.get("roleId") or row.get("role_id"))
             ]
+            total = int(payload.get("total") or len(items))
+            has_more = page * page_size < total
         elif target_type == "dept":
             payload = self.get("/system/dept/list", token, {"deptName": keyword})
             rows = _extract_payload_list(payload)
@@ -348,10 +377,18 @@ class RuoyiDirectoryClient:
                 for row in rows
                 if isinstance(row, Mapping) and (row.get("deptId") or row.get("dept_id"))
             ]
+            total = int(payload.get("total") or len(items))
+            has_more = False
         else:
             raise ValueError("target_type must be one of user, role, dept")
 
-        return {"items": items, "total": int(payload.get("total") or len(items))}
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_more": has_more,
+        }
 
 
 def list_knowledgebase_categories(token: str | None = None, *, client: RuoyiDirectoryClient | None = None) -> list[dict[str, Any]]:
@@ -368,5 +405,19 @@ def list_knowledgebase_categories(token: str | None = None, *, client: RuoyiDire
     return []
 
 
-def search_share_options(target_type: str, token: str, keyword: str = "", page: int = 1, page_size: int = 20) -> dict[str, Any]:
-    return RuoyiDirectoryClient.from_settings().search_options(target_type, token, keyword, page, page_size)
+def search_share_options(
+    target_type: str,
+    token: str,
+    keyword: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    department_id: str = "",
+) -> dict[str, Any]:
+    return RuoyiDirectoryClient.from_settings().search_options(
+        target_type,
+        token,
+        keyword,
+        page,
+        page_size,
+        department_id,
+    )

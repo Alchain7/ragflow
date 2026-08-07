@@ -1056,16 +1056,26 @@ def get_share_options(
     page_size: int = 20,
     dataset_id: str = "",
     tenant_id: str = "",
+    department_id: str = "",
 ):
     result = {"items": [], "total": 0}
+    loaded_from_ruoyi = False
     if ruoyi_token:
         try:
-            result = search_share_options(target_type, ruoyi_token, keyword, page, page_size)
+            result = search_share_options(
+                target_type,
+                ruoyi_token,
+                keyword,
+                page,
+                page_size,
+                department_id,
+            )
+            loaded_from_ruoyi = True
         except ValueError:
             raise
         except Exception as exc:
             logging.warning("Failed to load RuoYi share options, fallback to local users: %s", exc)
-    if not result.get("items"):
+    if not loaded_from_ruoyi:
         result = _search_local_share_options(target_type, keyword, page, page_size)
     if dataset_id:
         return _annotate_dataset_share_options(dataset_id, tenant_id, target_type, result)

@@ -130,6 +130,7 @@ async def replace_model_shares():
             data["model_name"],
             recipients,
             data.get("share_description", ""),
+            _current_ruoyi_token(),
         )
         if success:
             return get_result(data=result)
@@ -138,6 +139,21 @@ async def replace_model_shares():
         return get_error_data_result(message=result)
     except Exception:
         logging.exception("Failed to update model shares")
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/models/share/departments", methods=["GET"])  # noqa: F821
+@login_required
+def list_model_share_departments():
+    try:
+        success, result = model_catalog_service.get_model_share_department_scope(
+            current_user, _current_ruoyi_token()
+        )
+        if success:
+            return get_result(data={"items": result.get("items") or []})
+        return get_error_data_result(message=result)
+    except Exception:
+        logging.exception("Failed to list model share department scope")
         return get_error_data_result(message="Internal server error")
 
 
@@ -152,15 +168,41 @@ def list_model_share_options():
     try:
         page = max(int(request.args.get("page", 1)), 1)
         page_size = min(max(int(request.args.get("page_size", 30)), 1), 100)
+        success, scope = model_catalog_service.get_model_share_department_scope(
+            current_user, _current_ruoyi_token()
+        )
+        if not success:
+            return get_error_data_result(message=scope)
+        requested_department_id = str(
+            request.args.get("department_id", "") or ""
+        ).strip()
+        allowed_department_ids = set(scope.get("department_ids") or [])
+        if (
+            requested_department_id
+            and requested_department_id not in allowed_department_ids
+        ):
+            return get_error_permission_result(
+                message="Department is outside the model sharing scope"
+            )
+        effective_department_id = (
+            requested_department_id or scope.get("department_id") or ""
+        )
         success, result = dataset_api_service.get_share_options(
             _current_ruoyi_token(),
             "user",
             request.args.get("keyword", ""),
             page,
             page_size,
+            department_id=effective_department_id,
         )
         if not success:
             return get_error_data_result(message=result)
+        result = model_catalog_service.merge_model_share_admin_options(
+            result,
+            keyword=request.args.get("keyword", ""),
+            page=page,
+            ruoyi_token=_current_ruoyi_token(),
+        )
         success, result = model_catalog_service.annotate_model_share_options(
             current_user,
             request.args["provider_id"],

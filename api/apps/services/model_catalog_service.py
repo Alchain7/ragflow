@@ -5,8 +5,14 @@
 #  you may not use this file except in compliance with the License.
 #
 from collections import defaultdict
+from typing import Any, Mapping
 
 from api.apps.services import models_api_service
+from api.apps.services.ruoyi_directory_service import (
+    RuoyiDirectoryClient,
+    list_department_ids,
+    list_department_tree,
+)
 from api.db.db_models import TenantModel, TenantModelGrant, TenantModelInstance, TenantModelProvider, User
 from api.db.services.tenant_model_grant_service import (
     MODEL_GRANT_PLATFORM,
@@ -27,6 +33,44 @@ def _clean_list(value) -> list[str]:
     if isinstance(value, (list, tuple, set)):
         return [str(item).strip() for item in value if str(item).strip()]
     return [str(value).strip()] if str(value).strip() else []
+
+
+def _clean_text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _find_department_subtree(
+    nodes: list[dict[str, Any]], department_id: str
+) -> dict[str, Any] | None:
+    for node in nodes:
+        if _clean_text(node.get("id")) == department_id:
+            return node
+        children = node.get("children")
+        if isinstance(children, list):
+            matched = _find_department_subtree(children, department_id)
+            if matched:
+                return matched
+    return None
+
+
+def get_model_share_department_scope(user, ruoyi_token: str = ""):
+    department_id = _clean_text(getattr(user, "org_code", ""))
+    if not department_id:
+        return False, "当前用户未绑定 RuoYi 部门，无法分享模型"
+    tree = list_department_tree(ruoyi_token)
+    subtree = _find_department_subtree(tree, department_id)
+    if not subtree:
+        return False, "无法加载当前用户所属部门及下级部门"
+    department_ids = list_department_ids(
+        department_id,
+        include_children=True,
+        token=ruoyi_token,
+    )
+    return True, {
+        "items": [subtree],
+        "department_id": department_id,
+        "department_ids": department_ids,
+    }
 
 
 def is_admin(user) -> bool:
@@ -264,6 +308,94 @@ def _user_by_share_target_id(target_id: str):
     return User.get_or_none((User.id == target_id) | (User.ruoyi_user_id == target_id))
 
 
+def _target_profile_from_ruoyi(target_id: str, ruoyi_token: str) -> dict[str, Any]:
+    if not target_id or not ruoyi_token:
+        return {}
+    payload = RuoyiDirectoryClient.from_settings().get(
+        f"/system/user/{target_id}", ruoyi_token
+    )
+    row = payload.get("data") or payload.get("user") or {}
+    if not isinstance(row, Mapping):
+        row = {}
+    department = row.get("dept")
+    if not isinstance(department, Mapping):
+        department = {}
+    role_rows = payload.get("roles") or row.get("roles") or []
+    role_keys = set()
+    for role in role_rows if isinstance(role_rows, list) else []:
+        if isinstance(role, Mapping):
+            role_key = _clean_text(role.get("roleKey") or role.get("role_key"))
+        else:
+            role_key = _clean_text(role)
+        if role_key:
+            role_keys.add(role_key.lower())
+    return {
+        "department_id": _clean_text(
+            row.get("deptId")
+            or row.get("dept_id")
+            or department.get("deptId")
+            or department.get("id")
+        ),
+        "roles": role_keys,
+    }
+
+
+def _target_share_scope(target_id: str, ruoyi_token: str) -> tuple[str, bool]:
+    target_user = _user_by_share_target_id(target_id)
+    if target_user:
+        return (
+            _clean_text(getattr(target_user, "org_code", "")),
+            is_admin(target_user),
+        )
+    profile = _target_profile_from_ruoyi(target_id, ruoyi_token)
+    return (
+        _clean_text(profile.get("department_id")),
+        "admin" in set(profile.get("roles") or []),
+    )
+
+
+def _admin_share_options(keyword: str, ruoyi_token: str) -> list[dict]:
+    keyword_value = _clean_text(keyword).lower()
+    if keyword_value and keyword_value not in "admin 管理员":
+        return []
+
+    result = RuoyiDirectoryClient.from_settings().search_options(
+        "user",
+        ruoyi_token,
+        keyword="admin",
+        page=1,
+        page_size=100,
+    )
+    return [
+        item
+        for item in result.get("items") or []
+        if _clean_text(item.get("description")).lower() == "admin"
+    ]
+
+
+def merge_model_share_admin_options(
+    options: dict,
+    *,
+    keyword: str,
+    page: int,
+    ruoyi_token: str,
+) -> dict:
+    if page != 1:
+        return options
+    items = list(options.get("items") or [])
+    seen = {_clean_text(item.get("id")) for item in items}
+    admin_items = [
+        item
+        for item in _admin_share_options(keyword, ruoyi_token)
+        if _clean_text(item.get("id")) not in seen
+    ]
+    return {
+        **options,
+        "items": admin_items + items,
+        "total": int(options.get("total") or len(items)) + len(admin_items),
+    }
+
+
 def _share_conflict_message(conflicts: list[dict]) -> str:
     details = "；".join(
         f"{item['target_name']}（{item['reason']}）" for item in conflicts
@@ -295,7 +427,6 @@ def annotate_model_share_options(
     for option in options.get("items") or []:
         item = dict(option)
         target_id = str(item.get("id") or "").strip()
-        target_user = _user_by_share_target_id(target_id)
         if target_id in owner_subject_ids:
             item.update(
                 share_status="owner",
@@ -317,13 +448,6 @@ def annotate_model_share_options(
                 share_disabled=True,
                 share_reason="该模型已设为统一模型，用户已经可以使用",
             )
-        elif target_user and is_admin(target_user):
-            item.update(
-                share_status="admin",
-                share_status_label="已分享",
-                share_disabled=True,
-                share_reason="管理员可以使用所有人的模型",
-            )
         else:
             item.update(
                 share_status="available",
@@ -343,6 +467,7 @@ def replace_model_shares(
     model_name: str,
     recipients: list[dict],
     share_description: str = "",
+    ruoyi_token: str = "",
 ):
     provider, _, error = _get_model_owner(provider_id, instance_id, model_name)
     if error:
@@ -355,8 +480,11 @@ def replace_model_shares(
     }
     is_unified = any(grant.target_type == MODEL_GRANT_PLATFORM for grant in existing_grants)
     own_subject_ids = TenantModelGrantService.subject_ids_for_user_id(provider.tenant_id)
+    scope_success, scope = get_model_share_department_scope(user, ruoyi_token)
+    allowed_department_ids = set(scope.get("department_ids") or []) if scope_success else set()
     seen_target_ids = set()
     conflicts = []
+    out_of_scope = []
     for recipient in recipients or []:
         target_id = str(recipient.get("target_id") or recipient.get("id") or "").strip()
         target_name = str(recipient.get("target_name") or recipient.get("label") or target_id).strip()
@@ -370,13 +498,26 @@ def replace_model_shares(
         if target_id in own_subject_ids:
             conflicts.append({"target_name": target_name, "reason": "模型创建者"})
             continue
-        target_user = _user_by_share_target_id(target_id)
         if is_unified:
             conflicts.append({"target_name": target_name, "reason": "已有统一模型权限"})
-        elif target_user and is_admin(target_user):
-            conflicts.append({"target_name": target_name, "reason": "管理员已有全部模型权限"})
+            continue
+        if not scope_success:
+            return False, scope
+        try:
+            target_department_id, target_is_admin = _target_share_scope(
+                target_id, ruoyi_token
+            )
+        except Exception:
+            return False, f"无法校验分享对象：{target_name}"
+        if not target_is_admin and target_department_id not in allowed_department_ids:
+            out_of_scope.append(target_name)
     if conflicts:
         return False, _share_conflict_message(conflicts)
+    if out_of_scope:
+        return False, (
+            "模型只能分享给当前用户所属部门及下级部门的人员，或 admin 用户："
+            + "、".join(out_of_scope)
+        )
 
     grants = TenantModelGrantService.replace_user_grants(
         owner_tenant_id=provider.tenant_id,
