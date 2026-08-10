@@ -1,7 +1,7 @@
 {
-  "difyConsoleApiUrl": "http://192.168.0.104:5001",
+  "difyConsoleApiUrl": "http://192.168.0.222:18081",
   "difyPlaintextDebug": false,
   "difyServiceApiAllowedOrigins": [
-    "http://192.168.0.104:5001"
+    "http://192.168.0.222:18081"
   ]
 }

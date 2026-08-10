@@ -53,6 +53,12 @@ _SERVER_MANAGED_DIFY_INPUTS = (
     "id_card",
     "department_id",
     "idcard",
+    "user_name",
+    "username",
+    "dept_name",
+    "department_name",
+    "userName",
+    "deptName",
 )
 
 
@@ -166,11 +172,23 @@ def _next_stream_event(events):
 def _current_agent_context_inputs() -> dict[str, str]:
     department_id = str(getattr(current_user, "org_code", "") or "").strip()
     idcard = str(getattr(current_user, "id_card", "") or "").strip()
+    user_name = str(
+        getattr(current_user, "name", "")
+        or getattr(current_user, "nickname", "")
+        or ""
+    ).strip()
+    department_name = str(getattr(current_user, "org_name", "") or "").strip()
     return {
         "dept_id": department_id,
         "id_card": idcard,
         "department_id": department_id,
         "idcard": idcard,
+        "user_name": user_name,
+        "username": user_name,
+        "dept_name": department_name,
+        "department_name": department_name,
+        "userName": user_name,
+        "deptName": department_name,
     }
 
 
