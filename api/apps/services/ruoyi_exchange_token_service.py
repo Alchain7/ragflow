@@ -14,7 +14,7 @@ EXCHANGE_TOKEN_PREFIX = "rfx_"
 EXCHANGE_TOKEN_KEY_PREFIX = "ragflow:auth:exchange:"
 DEFAULT_EXCHANGE_TOKEN_TTL_SECONDS = 300
 MIN_EXCHANGE_TOKEN_TTL_SECONDS = 60
-MAX_EXCHANGE_TOKEN_TTL_SECONDS = 1800
+MAX_EXCHANGE_TOKEN_TTL_SECONDS = 43200
 
 
 class ExchangeTokenError(Exception):
@@ -53,14 +53,25 @@ def _token_key(token: str) -> str:
     return f"{EXCHANGE_TOKEN_KEY_PREFIX}{digest}"
 
 
-def issue_exchange_token(user: Any) -> IssuedExchangeToken:
-    ttl = get_exchange_token_ttl_seconds()
+def issue_exchange_token(
+    user: Any,
+    metadata: dict[str, Any] | None = None,
+    *,
+    ttl_seconds: int | None = None,
+) -> IssuedExchangeToken:
+    ttl = get_exchange_token_ttl_seconds() if ttl_seconds is None else max(
+        MIN_EXCHANGE_TOKEN_TTL_SECONDS,
+        min(int(ttl_seconds), MAX_EXCHANGE_TOKEN_TTL_SECONDS),
+    )
     token = f"{EXCHANGE_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    token_payload = {
+        "user_id": str(user.id),
+        "ruoyi_user_id": str(getattr(user, "ruoyi_user_id", "") or ""),
+    }
+    if metadata:
+        token_payload.update(metadata)
     payload = json.dumps(
-        {
-            "user_id": str(user.id),
-            "ruoyi_user_id": str(getattr(user, "ruoyi_user_id", "") or ""),
-        },
+        token_payload,
         ensure_ascii=True,
         separators=(",", ":"),
     )
@@ -69,9 +80,9 @@ def issue_exchange_token(user: Any) -> IssuedExchangeToken:
     return IssuedExchangeToken(access_token=token, expires_in=ttl)
 
 
-def resolve_exchange_token(token: str):
+def get_exchange_token_metadata(token: str) -> dict[str, Any]:
     if not is_exchange_token(token):
-        return None
+        return {}
 
     raw_payload = REDIS_CONN.get(_token_key(token))
     if not raw_payload:
@@ -79,9 +90,24 @@ def resolve_exchange_token(token: str):
 
     try:
         payload = json.loads(raw_payload)
-        user_id = str(payload["user_id"])
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ExchangeTokenExpiredError("The RAGFlow exchange token is invalid") from exc
+    if not isinstance(payload, dict) or not payload.get("user_id"):
+        raise ExchangeTokenExpiredError("The RAGFlow exchange token is invalid")
+    return payload
+
+
+def resolve_exchange_token(token: str):
+    user, _ = resolve_exchange_token_with_metadata(token)
+    return user
+
+
+def resolve_exchange_token_with_metadata(token: str):
+    if not is_exchange_token(token):
+        return None, {}
+
+    payload = get_exchange_token_metadata(token)
+    user_id = str(payload["user_id"])
 
     found, user = UserService.get_by_id(user_id)
     if not found or user is None:
@@ -90,7 +116,7 @@ def resolve_exchange_token(token: str):
         raise ExchangeTokenUserDisabledError("The RAGFlow user is disabled")
     if str(getattr(user, "is_active", "1")) == "0":
         raise ExchangeTokenUserDisabledError("The RAGFlow user is disabled")
-    return user
+    return user, payload
 
 
 def revoke_exchange_token(token: str) -> bool:

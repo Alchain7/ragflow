@@ -24,6 +24,7 @@ from rag.utils.redis_conn import REDIS_CONN
 
 
 RAGFLOW_KB_CATEGORY_DICT_TYPE = "ragflow_kb_category"
+RAGFLOW_KB_CATEGORY_CACHE_TTL_SECONDS = 300
 RAGFLOW_DEPARTMENT_TREE_CACHE_KEY = "ragflow:ruoyi:department_tree:v1"
 RAGFLOW_DEPARTMENT_TREE_CACHE_TTL_SECONDS = 300
 
@@ -302,6 +303,7 @@ class RuoyiDirectoryClient:
         page: int = 1,
         page_size: int = 20,
         department_id: str = "",
+        all_departments: bool = False,
     ) -> dict[str, Any]:
         target_type = (target_type or "").strip().lower()
         keyword = (keyword or "").strip()
@@ -309,6 +311,11 @@ class RuoyiDirectoryClient:
         page = max(int(page or 1), 1)
         page_size = max(int(page_size or 20), 1)
         if target_type == "user":
+            user_list_path = (
+                "/system/user/knowledge-share/list"
+                if all_departments
+                else "/system/user/list"
+            )
             base_params = {"pageNum": page, "pageSize": page_size}
             if department_id:
                 base_params["deptId"] = department_id
@@ -316,7 +323,7 @@ class RuoyiDirectoryClient:
             # RuoYi combines userName and nickName with AND. Query them
             # independently so one keyword can match either field.
             queries = [{**base_params, "userName": keyword}, {**base_params, "nickName": keyword}] if keyword else [base_params]
-            payloads = [self.get("/system/user/list", token, params) for params in queries]
+            payloads = [self.get(user_list_path, token, params) for params in queries]
             rows = []
             seen_user_ids: set[str] = set()
             for payload in payloads:
@@ -399,6 +406,11 @@ def list_knowledgebase_categories(token: str | None = None, *, client: RuoyiDire
         try:
             categories = (client or RuoyiDirectoryClient.from_settings()).get_dict_data(RAGFLOW_KB_CATEGORY_DICT_TYPE, token)
             if categories:
+                REDIS_CONN.set_obj(
+                    _dict_cache_key(RAGFLOW_KB_CATEGORY_DICT_TYPE),
+                    categories,
+                    RAGFLOW_KB_CATEGORY_CACHE_TTL_SECONDS,
+                )
                 return categories
         except Exception as exc:
             logging.warning("Failed to load RuoYi dict %s: %s", RAGFLOW_KB_CATEGORY_DICT_TYPE, exc)
@@ -412,6 +424,7 @@ def search_share_options(
     page: int = 1,
     page_size: int = 20,
     department_id: str = "",
+    all_departments: bool = False,
 ) -> dict[str, Any]:
     return RuoyiDirectoryClient.from_settings().search_options(
         target_type,
@@ -420,4 +433,5 @@ def search_share_options(
         page,
         page_size,
         department_id,
+        all_departments,
     )

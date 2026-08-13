@@ -43,7 +43,12 @@ from api.utils.validation_utils import (
     validate_and_parse_request_args,
 )
 from api.apps.services import dataset_api_service
-from api.apps.services.knowledge_storage_quota_service import KnowledgeStorageQuotaError, KnowledgeStorageQuotaService
+from api.apps.services.knowledge_storage_quota_service import (
+    DEFAULT_DEPARTMENT_STORAGE_LIMIT_BYTES,
+    KnowledgeStorageQuotaConflictError,
+    KnowledgeStorageQuotaError,
+    KnowledgeStorageQuotaService,
+)
 from api.db.services.knowledgebase_approval_service import KnowledgebaseApprovalService
 from common.misc_utils import thread_pool_exec
 
@@ -68,6 +73,13 @@ def _approval_configuration_forbidden():
 def _approval_review_forbidden():
     return get_error_data_result(
         message="You do not have permission to review this knowledgebase approval request.",
+        code=RetCode.AUTHENTICATION_ERROR,
+    )
+
+
+def _storage_quota_configuration_forbidden():
+    return get_error_data_result(
+        message="You do not have permission to manage department storage quotas.",
         code=RetCode.AUTHENTICATION_ERROR,
     )
 
@@ -101,6 +113,13 @@ def _retrieval_service_error(message, request_id=None):
     mappings = {
         "DATASET_APPROVAL_PENDING": (40901, "DATASET_APPROVAL_PENDING", "Knowledgebase approval is pending.", 409, False),
         "NO_ACCESSIBLE_DATASET": (40301, "NO_ACCESSIBLE_DATASET", "当前用户没有可检索的知识库", 403, False),
+        "NO_USABLE_DATASET": (
+            40902,
+            "EMBEDDING_MODEL_UNAVAILABLE",
+            "当前调用用户无法使用知识库关联的 Embedding 模型，请联系管理员授权该模型，或使用统一平台 Embedding 模型重新解析知识库后再分享。",
+            409,
+            False,
+        ),
         "Datasets not found!": (40401, "DATASET_NOT_FOUND", "知识库不存在或已被删除", 404, False),
         "Invalid search_id": (40402, "SEARCH_CONFIG_NOT_FOUND", "检索配置不存在", 404, False),
         "Datasets use different embedding models.": (40002, "EMBEDDING_MODEL_MISMATCH", "多个知识库的向量模型不一致", 400, False),
@@ -366,18 +385,113 @@ async def resubmit_approval_request(request_id):
 
 @manager.route("/datasets/storage-quota", methods=["GET"])  # noqa: F821
 @login_required
-@add_tenant_id_to_kwargs
-async def get_storage_quota(tenant_id):
-    """Return the current user's self-created knowledge-base storage quota."""
+async def get_storage_quota():
+    """Return the shared quota that applies to the current user's department."""
     try:
+        user = _current_user_object()
         status = await thread_pool_exec(
             KnowledgeStorageQuotaService.get_status,
-            tenant_id,
-            _current_ruoyi_token(),
+            str(getattr(user, "org_code", "") or ""),
         )
-        return get_result(data=status.to_dict())
+        result = status.to_dict()
+        result["department_name"] = str(getattr(user, "org_name", "") or "").strip() or None
+        return get_result(data=result)
     except KnowledgeStorageQuotaError as exc:
         return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+
+
+@manager.route("/datasets/<dataset_id>/storage-quota", methods=["GET"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def get_dataset_storage_quota(tenant_id, dataset_id):
+    """Return the department quota that applies to an accessible dataset."""
+    user = _current_user_object()
+    ruoyi_token = _current_ruoyi_token()
+    try:
+        success, dataset = await thread_pool_exec(
+            dataset_api_service.get_dataset,
+            dataset_id,
+            tenant_id,
+            user,
+            ruoyi_token,
+        )
+        if not success:
+            return get_error_data_result(message=dataset)
+        if not isinstance(dataset, dict):
+            return get_error_data_result(message="Knowledgebase not found.")
+
+        department_id = str(dataset.get("department_id") or "").strip()
+        status = await thread_pool_exec(
+            KnowledgeStorageQuotaService.get_status,
+            department_id,
+        )
+        result = status.to_dict()
+        result["department_name"] = str(dataset.get("department_name") or "").strip() or None
+        return get_result(data=result)
+    except ValueError as exc:
+        return get_error_argument_result(str(exc))
+    except KnowledgeStorageQuotaError as exc:
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+    except Exception as exc:
+        logging.exception(exc)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/storage-quota/configurations", methods=["GET"])  # noqa: F821
+@login_required
+async def list_storage_quota_configurations():
+    user = _current_user_object()
+    if not KnowledgeStorageQuotaService.has_manage_permission(user):
+        return _storage_quota_configuration_forbidden()
+    try:
+        result = await thread_pool_exec(KnowledgeStorageQuotaService.list_configurations)
+        return get_result(data=result)
+    except KnowledgeStorageQuotaError as exc:
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+    except OperationalError:
+        logging.exception("Failed to list department storage quota configurations")
+        return get_error_data_result(message="读取存储空间配置失败，请稍后重试。", code=RetCode.DATA_ERROR)
+
+
+@manager.route("/datasets/storage-quota/configurations", methods=["POST"])  # noqa: F821
+@login_required
+async def save_storage_quota_configuration():
+    user = _current_user_object()
+    if not KnowledgeStorageQuotaService.has_manage_permission(user):
+        return _storage_quota_configuration_forbidden()
+
+    req = await request.get_json() or {}
+    department_ids = req.get("department_ids") or []
+    if not isinstance(department_ids, list):
+        return get_error_argument_result("department_ids must be a list")
+    department_names = req.get("department_names") or {}
+    if not isinstance(department_names, dict):
+        return get_error_argument_result("department_names must be an object")
+    merge_conflicts = req.get("merge_conflicts") is True
+    try:
+        result = await thread_pool_exec(
+            KnowledgeStorageQuotaService.save_configuration,
+            root_department_id=req.get("root_department_id", ""),
+            root_department_name=req.get("root_department_name", ""),
+            department_ids=department_ids,
+            department_names=department_names,
+            limit_bytes=req.get("limit_bytes", DEFAULT_DEPARTMENT_STORAGE_LIMIT_BYTES),
+            user_id=str(getattr(user, "id", "") or ""),
+            ruoyi_token=_current_ruoyi_token(),
+            merge_conflicts=merge_conflicts,
+        )
+        return get_result(data=result)
+    except KnowledgeStorageQuotaConflictError as exc:
+        return construct_json_result(
+            code=RetCode.OPERATING_ERROR,
+            message=str(exc),
+            data={"conflicts": exc.conflicts},
+        )
+    except KnowledgeStorageQuotaError as exc:
+        return get_error_data_result(message=str(exc), code=RetCode.DATA_ERROR)
+    except OperationalError:
+        logging.exception("Failed to save department storage quota configuration")
+        return get_error_data_result(message="保存存储空间配置失败，请稍后重试。", code=RetCode.DATA_ERROR)
 
 
 @manager.route("/datasets/tags/aggregation", methods=["GET"])  # noqa: F821

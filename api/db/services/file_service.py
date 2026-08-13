@@ -739,7 +739,7 @@ class FileService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def delete_docs(cls, doc_ids, tenant_id):
+    def delete_docs(cls, doc_ids, tenant_id, ignore_missing=False):
         root_folder = FileService.get_root_folder(tenant_id)
         pf_id = root_folder["id"]
         FileService.init_knowledgebase_docs(pf_id, tenant_id)
@@ -749,6 +749,9 @@ class FileService(CommonService):
             try:
                 e, doc = DocumentService.get_by_id(doc_id)
                 if not e:
+                    if ignore_missing:
+                        logging.info("Document %s was already deleted; skipping cleanup", doc_id)
+                        continue
                     raise Exception("Document not found!")
                 tenant_id = DocumentService.get_tenant_id(doc_id)
                 if not tenant_id:

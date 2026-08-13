@@ -370,6 +370,43 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def get_storage_usage_by_department_ids(cls, department_ids):
+        """Return document bytes grouped by the knowledge base's owning department."""
+        normalized_ids = list(
+            dict.fromkeys(
+                str(department_id).strip()
+                for department_id in (department_ids or [])
+                if str(department_id).strip()
+            )
+        )
+        if not normalized_ids:
+            return {}
+
+        query = (
+            cls.model.select(
+                Knowledgebase.department_id.alias("department_id"),
+                fn.COALESCE(fn.SUM(cls.model.size), 0).alias("used_bytes"),
+            )
+            .join(Knowledgebase, on=(cls.model.kb_id == Knowledgebase.id))
+            .where(
+                Knowledgebase.department_id.in_(normalized_ids),
+                Knowledgebase.status == StatusEnum.VALID.value,
+                cls.model.status == StatusEnum.VALID.value,
+            )
+            .group_by(Knowledgebase.department_id)
+        )
+        return {
+            str(row["department_id"]): int(row["used_bytes"] or 0)
+            for row in query.dicts()
+            if row.get("department_id")
+        }
+
+    @classmethod
+    def get_total_size_by_department_ids(cls, department_ids):
+        return sum(cls.get_storage_usage_by_department_ids(department_ids).values())
+
+    @classmethod
+    @DB.connection_context()
     def get_all_doc_ids_by_kb_ids(cls, kb_ids):
         fields = [cls.model.id, cls.model.kb_id]
         docs = cls.model.select(*fields).where(cls.model.kb_id.in_(kb_ids))

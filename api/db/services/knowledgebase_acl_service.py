@@ -239,6 +239,53 @@ class KnowledgebaseAclService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def get_effective_access_details_for_kbs(cls, kb_ids: list[str], user) -> dict[str, dict[str, str]]:
+        """Resolve ACL level and share description for a page of datasets in one query."""
+        kb_ids = list(dict.fromkeys(_clean_text(kb_id) for kb_id in kb_ids if _clean_text(kb_id)))
+        if not kb_ids or not user:
+            return {}
+
+        subject = cls.build_subject(user)
+        subject_filter = cls._subject_filter(subject)
+        if subject_filter is None:
+            return {}
+
+        rows_by_kb: dict[str, list[Any]] = {}
+        rows = cls.model.select().where(
+            (cls.model.kb_id.in_(kb_ids))
+            & (cls.model.access_level.in_(VALID_ACL_ACCESS_LEVELS))
+            & subject_filter
+        ).order_by(cls.model.create_time.asc())
+        for row in rows:
+            rows_by_kb.setdefault(_clean_text(getattr(row, "kb_id", "")), []).append(row)
+
+        details: dict[str, dict[str, str]] = {}
+        for kb_id, kb_rows in rows_by_kb.items():
+            levels = {_clean_text(getattr(row, "access_level", "")) for row in kb_rows}
+            access_level = ACL_ACCESS_EDITOR if ACL_ACCESS_EDITOR in levels else ACL_ACCESS_VIEWER
+            ordered_rows = sorted(
+                kb_rows,
+                key=lambda row: 0
+                if _clean_text(getattr(row, "target_type", "")).lower() == ACL_TARGET_USER
+                and _clean_text(getattr(row, "target_id", "")) in subject.user_ids
+                else 1,
+            )
+            share_description = next(
+                (
+                    description
+                    for row in ordered_rows
+                    if (description := _clean_text(getattr(row, "share_description", "")))
+                ),
+                "",
+            )
+            details[kb_id] = {
+                "access_level": access_level,
+                "share_description": share_description,
+            }
+        return details
+
+    @classmethod
+    @DB.connection_context()
     def get_effective_share_description(cls, kb_id: str, user_id: str) -> str:
         subject = cls.get_subject_for_user_id(user_id)
         subject_filter = cls._subject_filter(subject)

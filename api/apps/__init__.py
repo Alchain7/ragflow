@@ -120,12 +120,13 @@ def _normalize_auth_types(auth_types=None):
 
 def _resolve_exchange_token_user(token):
     """Resolve an exchange token without initializing Redis during app imports."""
-    from api.apps.services.ruoyi_exchange_token_service import ExchangeTokenError, resolve_exchange_token
+    from api.apps.services.ruoyi_exchange_token_service import ExchangeTokenError, resolve_exchange_token_with_metadata
 
     try:
-        return resolve_exchange_token(token), None
+        user, metadata = resolve_exchange_token_with_metadata(token)
+        return user, None, metadata
     except ExchangeTokenError as error:
-        return None, error
+        return None, error, {}
 
 
 def _load_user_from_session():
@@ -211,7 +212,12 @@ def _load_user(auth_types=None):
 
     # Try JWT decoding
     if AUTH_JWT in auth_types:
-        exchange_user, exchange_error = _resolve_exchange_token_user(auth_token)
+        exchange_result = _resolve_exchange_token_user(auth_token)
+        if len(exchange_result) == 2:
+            exchange_user, exchange_error = exchange_result
+            exchange_metadata = {}
+        else:
+            exchange_user, exchange_error, exchange_metadata = exchange_result
         if exchange_error is not None:
             logging.warning("load_user from exchange token failed: %s", exchange_error)
             g.auth_error_code = exchange_error.error_code
@@ -221,6 +227,9 @@ def _load_user(auth_types=None):
             g.auth_type = AUTH_JWT
             g.user = exchange_user
             g.exchange_token = auth_token
+            g.third_party_application_id = str(
+                exchange_metadata.get("third_party_application_id") or ""
+            )
             return exchange_user
 
         if is_ruoyi_auth_enabled() and has_jwt_shape(auth_token):
@@ -358,7 +367,73 @@ def login_required(func: Callable[P, Awaitable[T]] = None, auth_types=None, inte
                         message=getattr(g, "auth_error_message", None) or "Authorization is not valid!",
                     )
                 raise QuartAuthUnauthorized()
-            return await current_app.ensure_async(func)(*args, **kwargs)
+
+            third_party_application_id = str(
+                getattr(g, "third_party_application_id", "") or ""
+            )
+            if not third_party_application_id:
+                return await current_app.ensure_async(func)(*args, **kwargs)
+
+            from api.apps.services.third_party_access_service import (
+                ThirdPartyAccessError,
+                begin_external_request,
+                complete_external_request,
+                record_rejected_external_request,
+            )
+
+            forwarded_for = request.headers.get("X-Forwarded-For", "")
+            client_ip = (
+                forwarded_for.split(",", 1)[0].strip()
+                or request.headers.get("X-Real-IP", "").strip()
+                or str(request.remote_addr or "")
+            )
+            request_id = (
+                request.headers.get("X-Request-ID", "")
+                or request.headers.get("X-Trace-ID", "")
+            )
+            try:
+                lease = begin_external_request(
+                    third_party_application_id,
+                    method=request.method,
+                    path=request.path,
+                    client_ip=client_ip,
+                    request_id=request_id,
+                )
+            except ThirdPartyAccessError as error:
+                record_rejected_external_request(
+                    third_party_application_id,
+                    method=request.method,
+                    path=request.path,
+                    client_ip=client_ip,
+                    request_id=request_id,
+                    error=error,
+                )
+                return get_integration_error_result(
+                    code=error.business_code,
+                    error_code=error.error_code,
+                    message=str(error),
+                    http_status=error.http_status,
+                    retryable=error.http_status in (429, 503, 504),
+                )
+
+            status_code = 500
+            error_message = ""
+            try:
+                result = await current_app.ensure_async(func)(*args, **kwargs)
+                if isinstance(result, tuple) and len(result) > 1 and isinstance(result[1], int):
+                    status_code = result[1]
+                else:
+                    status_code = int(getattr(result, "status_code", 200) or 200)
+                return result
+            except Exception as error:
+                error_message = str(error)
+                raise
+            finally:
+                complete_external_request(
+                    lease,
+                    status_code=status_code,
+                    error_message=error_message,
+                )
 
         return wrapper
 

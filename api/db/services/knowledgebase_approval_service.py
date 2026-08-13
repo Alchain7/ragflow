@@ -356,6 +356,109 @@ class KnowledgebaseApprovalService:
         )
 
     @staticmethod
+    @DB.connection_context()
+    def list_reviewers_for_departments(
+        department_ids: list[str],
+        token: str | None = None,
+    ) -> dict[str, list[dict]]:
+        """Resolve reviewers for several departments without per-dataset queries."""
+        department_ids = list(
+            dict.fromkeys(
+                str(department_id or "").strip()
+                for department_id in department_ids
+                if str(department_id or "").strip()
+            )
+        )
+        results: dict[str, list[dict]] = {department_id: [] for department_id in department_ids}
+        if not department_ids:
+            return results
+
+        reviewers = list(
+            KnowledgebaseApprovalReviewer.select().where(
+                KnowledgebaseApprovalReviewer.enabled == True  # noqa: E712
+            )
+        )
+        if not reviewers:
+            return results
+
+        reviewer_ids = [str(reviewer.id) for reviewer in reviewers]
+        scopes_by_reviewer: dict[str, list] = {reviewer_id: [] for reviewer_id in reviewer_ids}
+        scopes = KnowledgebaseApprovalScope.select().where(
+            KnowledgebaseApprovalScope.reviewer_id.in_(reviewer_ids)
+        )
+        for scope in scopes:
+            scopes_by_reviewer.setdefault(str(scope.reviewer_id), []).append(scope)
+
+        local_user_ids = [
+            str(reviewer.reviewer_user_id)
+            for reviewer in reviewers
+            if reviewer.reviewer_user_id
+        ]
+        ruoyi_user_ids = [
+            str(reviewer.reviewer_ruoyi_user_id)
+            for reviewer in reviewers
+            if reviewer.reviewer_ruoyi_user_id
+        ]
+        if local_user_ids:
+            user_filter = User.id.in_(local_user_ids)
+            if ruoyi_user_ids:
+                user_filter = user_filter | User.ruoyi_user_id.in_(ruoyi_user_ids)
+        else:
+            user_filter = User.ruoyi_user_id.in_(ruoyi_user_ids)
+        users = list(User.select().where(user_filter)) if local_user_ids or ruoyi_user_ids else []
+        users_by_id = {str(user.id): user for user in users}
+        users_by_ruoyi_id = {
+            str(user.ruoyi_user_id): user
+            for user in users
+            if getattr(user, "ruoyi_user_id", None)
+        }
+
+        expanded_scope_cache: dict[tuple[str, bool], set[str]] = {}
+        seen_by_department: dict[str, set[str]] = {department_id: set() for department_id in department_ids}
+        for reviewer in reviewers:
+            reviewer_user = users_by_id.get(str(reviewer.reviewer_user_id or ""))
+            if not reviewer_user:
+                reviewer_user = users_by_ruoyi_id.get(str(reviewer.reviewer_ruoyi_user_id or ""))
+
+            valid_department_ids: set[str] = set()
+            if not bool(getattr(reviewer, "explicit_scopes", False)):
+                own_department_id = str(getattr(reviewer_user, "org_code", "") or "").strip()
+                if own_department_id:
+                    valid_department_ids.add(own_department_id)
+
+            for scope in scopes_by_reviewer.get(str(reviewer.id), []):
+                scope_key = (
+                    str(scope.department_id or "").strip(),
+                    bool(scope.include_children),
+                )
+                if scope_key not in expanded_scope_cache:
+                    expanded_scope_cache[scope_key] = set(
+                        _list_department_ids(
+                            scope_key[0],
+                            include_children=scope_key[1],
+                            token=token,
+                        )
+                    )
+                valid_department_ids.update(expanded_scope_cache[scope_key])
+
+            target_id = str(reviewer.reviewer_ruoyi_user_id or reviewer.reviewer_user_id or reviewer.id)
+            reviewer_data = {
+                "id": reviewer.id,
+                "user_id": reviewer.reviewer_user_id,
+                "ruoyi_user_id": reviewer.reviewer_ruoyi_user_id,
+                "name": reviewer.reviewer_name
+                or getattr(reviewer_user, "name", "")
+                or getattr(reviewer_user, "nickname", "")
+                or target_id,
+            }
+            for department_id in department_ids:
+                if department_id not in valid_department_ids or target_id in seen_by_department[department_id]:
+                    continue
+                seen_by_department[department_id].add(target_id)
+                results[department_id].append(reviewer_data)
+        return results
+
+    @staticmethod
     def list_reviewers_for_department(
         department_id: str,
         token: str | None = None,

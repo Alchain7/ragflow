@@ -27,9 +27,11 @@ from api.apps import current_user, login_required
 from api.apps.services.dify_app_service import (
     DifyVisibleAppsError,
     get_app_parameters,
+    log_dify_call_chain_diagnostic,
     list_visible_apps,
     log_dify_plaintext_debug_request,
     open_app_chat_stream,
+    run_jump_app,
     stop_app_task,
     upload_app_file,
 )
@@ -149,6 +151,20 @@ def _dify_error_response(
     code_suffix: int,
     trace_session_id: str = "",
 ):
+    log_dify_call_chain_diagnostic(
+        "ragflow_error_response",
+        trace_session_id,
+        {
+            "http_status": exc.http_status,
+            "error_code": exc.error_code,
+            "message": str(exc),
+            "retryable": exc.retryable,
+            "request_id": exc.request_id,
+            "upstream_status": exc.upstream_status,
+            "upstream_code": exc.upstream_code,
+        },
+        force=True,
+    )
     return get_integration_error_result(
         code=exc.http_status * 100 + code_suffix,
         error_code=exc.error_code,
@@ -326,6 +342,48 @@ async def get_dify_app_parameters(app_id):
     return response
 
 
+@manager.route("/dify/apps/<app_id>/jump", methods=["POST"])  # noqa: F821
+@login_required(integration_errors=True)
+async def run_dify_jump_application(app_id):
+    trace_session_id = _trace_session_id()
+    try:
+        ruoyi_token = await _current_ruoyi_token()
+        url = await thread_pool_exec(
+            run_jump_app,
+            app_id,
+            str(current_user.id),
+            trusted_inputs=_current_agent_context_inputs(),
+            ruoyi_token=ruoyi_token,
+            console_api_url=_current_dify_console_api_url(),
+            trace_session_id=trace_session_id,
+        )
+    except DifyVisibleAppsError as exc:
+        return _dify_error_response(
+            exc,
+            code_suffix=6,
+            trace_session_id=trace_session_id,
+        )
+    except Exception:
+        logger.exception(
+            "Dify jump workflow failed: app_id=%s trace_session_id=%s",
+            app_id,
+            trace_session_id,
+        )
+        return get_integration_error_result(
+            code=50306,
+            error_code="DIFY_JUMP_WORKFLOW_ERROR",
+            message="Dify jump workflow is temporarily unavailable",
+            http_status=503,
+            retryable=True,
+            trace_session_id=trace_session_id,
+        )
+
+    response = get_json_result(data={"url": url})
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @manager.route("/dify/apps/<app_id>/chat-messages", methods=["POST"])  # noqa: F821
 @login_required(integration_errors=True)
 async def chat_with_dify_app(app_id):
@@ -338,6 +396,28 @@ async def chat_with_dify_app(app_id):
     session_id = str(req.get("session_id") or "")
     message_id = str(req.get("message_id") or "")
     trace_session_id = _trace_session_id(session_id, message_id)
+    log_dify_call_chain_diagnostic(
+        "ragflow_inbound_request",
+        trace_session_id,
+        {
+            "method": request.method,
+            "path": request.path,
+            "app_id": app_id,
+            "user_id": user_id,
+            "headers": {
+                "Content-Type": request.headers.get("Content-Type", ""),
+                "Authorization": request.headers.get("Authorization", ""),
+                "X-RuoYi-Authorization": request.headers.get(
+                    "X-RuoYi-Authorization", ""
+                )
+                or request.headers.get("X-Ruoyi-Authorization", ""),
+                "X-Trace-Session-Id": request.headers.get(
+                    "X-Trace-Session-Id", ""
+                ),
+            },
+            "body": req,
+        },
+    )
 
     try:
         ruoyi_token = await _current_ruoyi_token()
@@ -361,12 +441,29 @@ async def chat_with_dify_app(app_id):
             trace_session_id=trace_session_id,
         )
     except Exception:
+        logger.exception(
+            "Dify app chat initialization failed: app_id=%s "
+            "trace_session_id=%s",
+            app_id,
+            trace_session_id,
+        )
+        log_dify_call_chain_diagnostic(
+            "ragflow_error_response",
+            trace_session_id,
+            {
+                "http_status": 503,
+                "error_code": "DIFY_APP_CHAT_ERROR",
+                "message": "Dify app chat service is temporarily unavailable",
+            },
+            force=True,
+        )
         return get_integration_error_result(
             code=50302,
             error_code="DIFY_APP_CHAT_ERROR",
             message="Dify app chat service is temporarily unavailable",
             http_status=503,
             retryable=True,
+            trace_session_id=trace_session_id,
         )
 
     async def response_stream():
@@ -380,6 +477,7 @@ async def chat_with_dify_app(app_id):
             "status": "",
         }
         completed = False
+        frontend_event_index = 0
         started_at = time.monotonic()
         last_event_at = started_at
         pending_next_event = None
@@ -427,7 +525,15 @@ async def chat_with_dify_app(app_id):
             return result
 
         def as_sse(payload: dict, *, code: int = 0, message: str = "success"):
+            nonlocal frontend_event_index
             body = {"code": code, "message": message, "data": payload}
+            frontend_event_index += 1
+            log_dify_call_chain_diagnostic(
+                "ragflow_frontend_sse",
+                trace_session_id,
+                body,
+                event_index=frontend_event_index,
+            )
             return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
 
         try:
@@ -520,6 +626,20 @@ async def chat_with_dify_app(app_id):
                 answer=answer,
                 dify_conversation_id=metadata["conversation_id"],
                 dify_mode=stream.mode,
+            )
+            log_dify_call_chain_diagnostic(
+                "ragflow_completed",
+                trace_session_id,
+                {
+                    "app_id": app_id,
+                    "mode": stream.mode,
+                    "query": query,
+                    "answer": answer,
+                    "chat_id": chat_id,
+                    "session_id": session_id,
+                    "message_id": message_id,
+                    "metadata": metadata,
+                },
             )
             yield as_sse(
                 build_payload(

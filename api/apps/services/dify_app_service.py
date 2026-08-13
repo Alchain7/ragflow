@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
@@ -13,6 +14,38 @@ from common.file_utils import get_project_base_directory
 
 
 logger = logging.getLogger(__name__)
+
+
+_DEBUG_PAYLOAD_MISSING = object()
+_DIFY_RESPONSE_DEBUG_MAX_CHARS = 8192
+_DIFY_RESPONSE_DEBUG_MAX_EVENTS = 200
+_DIFY_RESPONSE_HEADER_ALLOWLIST = {
+    "content-type",
+    "server",
+    "x-env",
+    "x-request-id",
+    "x-trace-id",
+    "x-version",
+}
+_DIFY_DEBUG_SENSITIVE_KEY_MARKERS = {
+    "accesstoken",
+    "apikey",
+    "authorization",
+    "cookie",
+    "credential",
+    "idcard",
+    "password",
+    "secret",
+    "token",
+}
+_DIFY_DEBUG_BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s\"',;]+")
+_DIFY_DEBUG_API_KEY_PATTERN = re.compile(
+    r"(?i)\b(?:app|sk)-[A-Za-z0-9_-]{8,}\b"
+)
+_DIFY_DEBUG_JWT_PATTERN = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+)
+_DIFY_DEBUG_ID_CARD_PATTERN = re.compile(r"(?<!\d)\d{17}[0-9Xx](?!\d)")
 
 
 class DifyVisibleAppsError(Exception):
@@ -144,6 +177,48 @@ def is_dify_plaintext_debug_enabled() -> bool:
     return False
 
 
+def is_dify_response_debug_enabled() -> bool:
+    """Return whether sanitized Dify success responses should be logged."""
+    runtime_value = _runtime_dify_config().get("difyResponseDebug")
+    if isinstance(runtime_value, bool):
+        return runtime_value
+    if isinstance(runtime_value, str) and runtime_value.strip():
+        return runtime_value.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    return False
+
+
+def _runtime_debug_positive_int(key: str, default: int, maximum: int) -> int:
+    value = _runtime_dify_config().get(key)
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return default
+    if normalized <= 0:
+        return default
+    return min(normalized, maximum)
+
+
+def _dify_response_debug_max_chars() -> int:
+    return _runtime_debug_positive_int(
+        "difyResponseDebugMaxChars",
+        _DIFY_RESPONSE_DEBUG_MAX_CHARS,
+        65536,
+    )
+
+
+def _dify_response_debug_max_events() -> int:
+    return _runtime_debug_positive_int(
+        "difyResponseDebugMaxEvents",
+        _DIFY_RESPONSE_DEBUG_MAX_EVENTS,
+        2000,
+    )
+
+
 def _debug_json(value: Any) -> str:
     try:
         return json.dumps(value, ensure_ascii=False, default=str)
@@ -174,6 +249,208 @@ def log_dify_plaintext_debug_request(
     )
 
 
+def _is_dify_debug_sensitive_key(key: Any) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", str(key or "").lower())
+    return any(marker in normalized for marker in _DIFY_DEBUG_SENSITIVE_KEY_MARKERS)
+
+
+def _redact_dify_debug_text(value: Any) -> str:
+    text = str(value or "")
+    text = _DIFY_DEBUG_BEARER_PATTERN.sub("Bearer <redacted>", text)
+    text = _DIFY_DEBUG_API_KEY_PATTERN.sub("<redacted-api-key>", text)
+    text = _DIFY_DEBUG_JWT_PATTERN.sub("<redacted-token>", text)
+    return _DIFY_DEBUG_ID_CARD_PATTERN.sub("<redacted-id-card>", text)
+
+
+def _sanitize_dify_debug_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 8:
+        return "<max-depth>"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _redact_dify_debug_text(value)
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in list(value.items())[:200]:
+            normalized_key = str(key)
+            result[normalized_key] = (
+                "<redacted>"
+                if _is_dify_debug_sensitive_key(normalized_key)
+                else _sanitize_dify_debug_value(item, depth=depth + 1)
+            )
+        if len(value) > 200:
+            result["<truncated-fields>"] = len(value) - 200
+        return result
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+        result = [
+            _sanitize_dify_debug_value(item, depth=depth + 1)
+            for item in items[:200]
+        ]
+        if len(items) > 200:
+            result.append(f"<truncated-items:{len(items) - 200}>")
+        return result
+    return _redact_dify_debug_text(value)
+
+
+def _truncate_dify_debug_text(value: str) -> str:
+    max_chars = _dify_response_debug_max_chars()
+    if len(value) <= max_chars:
+        return value
+    omitted = len(value) - max_chars
+    return f"{value[:max_chars]}...<truncated:{omitted} chars>"
+
+
+def _dify_debug_url_target(url: str) -> str:
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    return parsed.path or "<unknown>"
+
+
+def log_dify_call_chain_diagnostic(
+    stage: str,
+    trace_session_id: str,
+    payload: Any,
+    *,
+    event_index: int | None = None,
+    force: bool = False,
+) -> None:
+    """Log one sanitized step of the RAGFlow-to-Dify request lifecycle."""
+    try:
+        if not force and not is_dify_response_debug_enabled():
+            return
+
+        if event_index is not None:
+            event_limit = _dify_response_debug_max_events()
+            if event_index > event_limit:
+                if event_index == event_limit + 1:
+                    logger.warning(
+                        "Dify call chain diagnostic limit reached: "
+                        "trace_session_id=%s stage=%s max_events=%s",
+                        _redact_dify_debug_text(trace_session_id),
+                        stage,
+                        event_limit,
+                    )
+                return
+
+        safe_payload = _sanitize_dify_debug_value(payload)
+        rendered_payload = _truncate_dify_debug_text(_debug_json(safe_payload))
+        logger.info(
+            "Dify call chain diagnostic: trace_session_id=%s stage=%s "
+            "event_index=%s payload=%s",
+            _redact_dify_debug_text(trace_session_id) or "<missing>",
+            str(stage or "<missing>"),
+            event_index if event_index is not None else "-",
+            rendered_payload,
+        )
+    except Exception:
+        logger.exception(
+            "Dify call chain diagnostic logging failed: "
+            "trace_session_id=%s stage=%s",
+            _redact_dify_debug_text(trace_session_id),
+            stage,
+        )
+
+
+def _dify_response_debug_headers(response) -> dict[str, str]:
+    headers = getattr(response, "headers", None)
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        str(name): _redact_dify_debug_text(value)
+        for name, value in headers.items()
+        if str(name).lower() in _DIFY_RESPONSE_HEADER_ALLOWLIST
+    }
+
+
+def _dify_response_debug_payload(response) -> Any:
+    try:
+        return response.json()
+    except Exception:
+        return getattr(response, "text", "") or ""
+
+
+def _dify_response_debug_target(response) -> str:
+    return _dify_debug_url_target(str(getattr(response, "url", "") or ""))
+
+
+def _log_dify_response_diagnostic(
+    response,
+    operation: str,
+    *,
+    payload: Any = _DEBUG_PAYLOAD_MISSING,
+    force: bool = False,
+) -> None:
+    try:
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        failed = status_code < 200 or status_code >= 300
+        if not force and not failed and not is_dify_response_debug_enabled():
+            return
+
+        if payload is _DEBUG_PAYLOAD_MISSING:
+            payload = _dify_response_debug_payload(response)
+        safe_payload = _sanitize_dify_debug_value(payload)
+        rendered_payload = _truncate_dify_debug_text(_debug_json(safe_payload))
+        log_method = logger.warning if failed or force else logger.info
+        log_method(
+            "Dify response diagnostic: operation=%s status=%s target=%s headers=%s payload=%s",
+            operation,
+            status_code,
+            _dify_response_debug_target(response),
+            _debug_json(_dify_response_debug_headers(response)),
+            rendered_payload,
+        )
+    except Exception:
+        logger.exception(
+            "Dify response diagnostic logging failed: operation=%s",
+            operation,
+        )
+
+
+def _log_dify_sse_diagnostic(
+    operation: str,
+    mode: str,
+    event: Mapping[str, Any],
+    *,
+    trace_session_id: str = "",
+    event_index: int | None = None,
+    force: bool = False,
+) -> None:
+    try:
+        if not force and not is_dify_response_debug_enabled():
+            return
+        safe_event = _sanitize_dify_debug_value(event)
+        rendered_event = _truncate_dify_debug_text(_debug_json(safe_event))
+        log_method = logger.warning if force else logger.info
+        log_method(
+            "Dify SSE response diagnostic: trace_session_id=%s operation=%s "
+            "mode=%s event=%s payload=%s",
+            _redact_dify_debug_text(trace_session_id) or "<missing>",
+            operation,
+            mode,
+            str(event.get("event") or "<missing>"),
+            rendered_event,
+        )
+        log_dify_call_chain_diagnostic(
+            "agent_raw_response",
+            trace_session_id,
+            {
+                "operation": operation,
+                "mode": mode,
+                "event": event,
+            },
+            event_index=event_index,
+            force=force,
+        )
+    except Exception:
+        logger.exception(
+            "Dify SSE response diagnostic logging failed: operation=%s mode=%s",
+            operation,
+            mode,
+        )
+
+
 def _log_dify_outbound_request(
     method: str,
     url: str,
@@ -198,10 +475,10 @@ def _log_dify_outbound_request(
     )
     body_fields = sorted(json_body) if isinstance(json_body, Mapping) else []
     logger.info(
-        "Dify outbound request: method=%s host=%s path=%s header_names=%s "
+        "Dify outbound request: method=%s target=%s path=%s header_names=%s "
         "has_app_authorization=%s has_ruoyi_authorization=%s param_names=%s body_fields=%s",
         method.upper(),
-        parsed.hostname or "",
+        parsed.netloc or parsed.hostname or "",
         parsed.path,
         header_names,
         bool((headers or {}).get("Authorization")),
@@ -213,6 +490,7 @@ def _log_dify_outbound_request(
 
 def _decode_response(response) -> Mapping[str, Any]:
     if response.status_code < 200 or response.status_code >= 300:
+        _log_dify_response_diagnostic(response, "visible_apps")
         upstream_error = _upstream_error_payload(response)
         public_status = _public_service_error_status(response.status_code)
         error_code = {
@@ -235,6 +513,7 @@ def _decode_response(response) -> Mapping[str, Any]:
     try:
         payload = response.json()
     except Exception as exc:
+        _log_dify_response_diagnostic(response, "visible_apps", force=True)
         raise DifyVisibleAppsError(
             "Dify visible apps response is not valid JSON",
             http_status=502,
@@ -243,12 +522,19 @@ def _decode_response(response) -> Mapping[str, Any]:
         ) from exc
 
     if not isinstance(payload, Mapping):
+        _log_dify_response_diagnostic(
+            response,
+            "visible_apps",
+            payload=payload,
+            force=True,
+        )
         raise DifyVisibleAppsError(
             "Dify visible apps response must be a JSON object",
             http_status=502,
             error_code="DIFY_VISIBLE_APPS_BAD_RESPONSE",
             retryable=True,
         )
+    _log_dify_response_diagnostic(response, "visible_apps", payload=payload)
     return payload
 
 
@@ -268,6 +554,7 @@ def _sanitize_app(app: Any) -> dict[str, Any] | None:
         "id": str(app.get("id") or ""),
         "name": str(app.get("name") or ""),
         "app_type": str(app.get("app_type") or ""),
+        "reference_type": str(app.get("reference_type") or "") or None,
         "agent_type": app.get("agent_type")
         if app.get("agent_type") is not None
         else None,
@@ -552,6 +839,7 @@ def _resolve_service_app(
 
 def _decode_service_response(response, operation: str) -> Mapping[str, Any]:
     if response.status_code < 200 or response.status_code >= 300:
+        _log_dify_response_diagnostic(response, operation)
         upstream_error = _upstream_error_payload(response)
         upstream_error_code = upstream_error.get("code")
         upstream_error_suffix = (
@@ -574,6 +862,7 @@ def _decode_service_response(response, operation: str) -> Mapping[str, Any]:
     try:
         payload = response.json()
     except Exception as exc:
+        _log_dify_response_diagnostic(response, operation, force=True)
         raise DifyVisibleAppsError(
             f"Dify app {operation} response is not valid JSON",
             http_status=502,
@@ -581,12 +870,19 @@ def _decode_service_response(response, operation: str) -> Mapping[str, Any]:
             retryable=True,
         ) from exc
     if not isinstance(payload, Mapping):
+        _log_dify_response_diagnostic(
+            response,
+            operation,
+            payload=payload,
+            force=True,
+        )
         raise DifyVisibleAppsError(
             f"Dify app {operation} response is invalid",
             http_status=502,
             error_code=f"DIFY_APP_{operation.upper()}_BAD_RESPONSE",
             retryable=True,
         )
+    _log_dify_response_diagnostic(response, operation, payload=payload)
     return payload
 
 
@@ -926,6 +1222,125 @@ def _validate_required_inputs(
         )
 
 
+def _jump_output_url(result: Mapping[str, Any]) -> str:
+    data = result.get("data")
+    if not isinstance(data, Mapping):
+        raise DifyVisibleAppsError(
+            "Dify jump workflow response is invalid",
+            http_status=502,
+            error_code="DIFY_JUMP_WORKFLOW_BAD_RESPONSE",
+            retryable=True,
+        )
+
+    if str(data.get("status") or "").lower() != "succeeded":
+        raise DifyVisibleAppsError(
+            "Dify jump workflow did not complete successfully",
+            http_status=502,
+            error_code="DIFY_JUMP_WORKFLOW_FAILED",
+            retryable=False,
+        )
+
+    outputs = data.get("outputs")
+    if not isinstance(outputs, Mapping):
+        raise DifyVisibleAppsError(
+            "Dify jump workflow outputs are invalid",
+            http_status=502,
+            error_code="DIFY_JUMP_WORKFLOW_BAD_RESPONSE",
+            retryable=True,
+        )
+
+    url = outputs.get("url")
+    if not isinstance(url, str) or not url.strip():
+        raise DifyVisibleAppsError(
+            "Dify jump workflow did not return a URL",
+            http_status=502,
+            error_code="DIFY_JUMP_URL_MISSING",
+            retryable=False,
+        )
+
+    normalized_url = url.strip()
+    parsed = urlparse(normalized_url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+    ):
+        raise DifyVisibleAppsError(
+            "Dify jump workflow returned an invalid URL",
+            http_status=502,
+            error_code="DIFY_JUMP_URL_INVALID",
+            retryable=False,
+        )
+    return normalized_url
+
+
+def run_jump_app(
+    app_id: str,
+    user: str,
+    *,
+    trusted_inputs: Mapping[str, Any] | None = None,
+    ruoyi_token: str,
+    console_api_url: str = "",
+    trace_session_id: str = "",
+    session=None,
+) -> str:
+    """Run a Dify web-jump workflow and return its validated target URL."""
+    app, api_key, configuration = _load_app_configuration(
+        app_id,
+        ruoyi_token,
+        console_api_url,
+        session=session,
+    )
+    if str(app.get("reference_type") or "").strip().lower() != "jump":
+        raise DifyVisibleAppsError(
+            "Dify app is not a web-jump application",
+            http_status=409,
+            error_code="DIFY_APP_REFERENCE_UNSUPPORTED",
+            retryable=False,
+        )
+    if configuration["mode"] != "workflow":
+        raise DifyVisibleAppsError(
+            "Dify web-jump application must be a workflow",
+            http_status=409,
+            error_code="DIFY_JUMP_APP_MODE_INVALID",
+            retryable=False,
+        )
+
+    inputs = _apply_trusted_inputs(
+        {},
+        trusted_inputs,
+        configuration["input_forms"],
+    )
+    _validate_required_inputs(inputs, configuration["input_forms"])
+    headers = _service_headers(
+        api_key,
+        ruoyi_token,
+        trace_session_id=trace_session_id,
+    )
+    url = _service_endpoint_url(
+        str(app.get("service_api_url") or ""),
+        "workflows/run",
+    )
+    body = {
+        "inputs": inputs,
+        "response_mode": "blocking",
+        "user": str(user or "ragflow-user"),
+    }
+    _log_dify_outbound_request("POST", url, headers=headers, json_body=body)
+
+    client = session or requests
+    timeout = float(os.getenv("DIFY_APP_CHAT_TIMEOUT", "120"))
+    response = client.post(url, headers=headers, json=body, timeout=timeout)
+    try:
+        result = _decode_service_response(response, "jump")
+        return _jump_output_url(result)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
 def _workflow_answer(result: Mapping[str, Any]) -> str:
     data = result.get("data")
     if not isinstance(data, Mapping):
@@ -1140,6 +1555,19 @@ def _prepare_app_request(
         accept="text/event-stream",
     )
     url = _service_endpoint_url(str(app.get("service_api_url") or ""), endpoint)
+    log_dify_call_chain_diagnostic(
+        "agent_outbound_request",
+        trace_session_id,
+        {
+            "app_id": app_id,
+            "mode": mode,
+            "operation": operation,
+            "method": "POST",
+            "target": _dify_debug_url_target(url),
+            "header_names": sorted(headers),
+            "body": body,
+        },
+    )
     _log_dify_outbound_request("POST", url, headers=headers, json_body=body)
     return mode, operation, url, headers, body
 
@@ -1239,6 +1667,7 @@ def _iter_app_stream_events(
     *,
     mode: str,
     operation: str,
+    trace_session_id: str = "",
 ) -> Iterator[dict[str, Any]]:
     metadata: dict[str, Any] = {}
     think_filter = _ThinkStreamFilter()
@@ -1247,10 +1676,40 @@ def _iter_app_stream_events(
     observed_events: list[str] = []
     observed_key_sets: set[tuple[str, ...]] = set()
     last_progress_signature: tuple[str, str, str] | None = None
+    response_debug_event_count = 0
+    response_debug_limit_reported = False
+    response_debug_event_limit = _dify_response_debug_max_events()
     try:
         for event in _iter_sse_payloads(response):
             _stream_metadata(event, metadata)
             event_name = str(event.get("event") or "").strip().lower()
+            if event_name == "error":
+                _log_dify_sse_diagnostic(
+                    operation,
+                    mode,
+                    event,
+                    trace_session_id=trace_session_id,
+                    event_index=response_debug_event_count + 1,
+                    force=True,
+                )
+            elif is_dify_response_debug_enabled():
+                if response_debug_event_count < response_debug_event_limit:
+                    _log_dify_sse_diagnostic(
+                        operation,
+                        mode,
+                        event,
+                        trace_session_id=trace_session_id,
+                        event_index=response_debug_event_count + 1,
+                    )
+                    response_debug_event_count += 1
+                elif not response_debug_limit_reported:
+                    response_debug_limit_reported = True
+                    logger.warning(
+                        "Dify SSE response diagnostic limit reached: operation=%s mode=%s max_events=%s",
+                        operation,
+                        mode,
+                        response_debug_event_limit,
+                    )
             observed_events.append(event_name or "<missing>")
             observed_key_sets.add(tuple(sorted(str(key) for key in event.keys())))
             if event_name == "error":
@@ -1396,7 +1855,12 @@ def open_app_chat_stream(
                 close()
     return DifyAppMessageStream(
         mode=mode,
-        events=_iter_app_stream_events(response, mode=mode, operation=operation),
+        events=_iter_app_stream_events(
+            response,
+            mode=mode,
+            operation=operation,
+            trace_session_id=trace_session_id,
+        ),
         close=getattr(response, "close", lambda: None),
     )
 

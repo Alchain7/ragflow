@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+from time import perf_counter
 from types import SimpleNamespace
 
 from api.db import TenantPermission
@@ -87,11 +88,70 @@ def _bool_arg(value) -> bool:
     return bool(value)
 
 
+def _is_platform_admin_user(user) -> bool:
+    if not user:
+        return False
+    if bool(getattr(user, "is_superuser", False)):
+        return True
+    roles = getattr(user, "ruoyi_roles", None) or []
+    if isinstance(roles, str):
+        try:
+            parsed_roles = json.loads(roles)
+            roles = parsed_roles if isinstance(parsed_roles, list) else roles.split(",")
+        except (TypeError, ValueError):
+            roles = roles.split(",")
+    return "admin" in {str(role).strip().lower() for role in roles if str(role).strip()}
+
+
+def _build_dataset_list_decoration_context(
+    kbs: list[dict],
+    tenant_id: str,
+    joined_tenant_ids: set[str],
+    ruoyi_token: str | None,
+) -> dict:
+    get_current_user = getattr(UserService, "get_by_id", None)
+    if not callable(get_current_user):
+        return {}
+    dataset_ids = [str(kb.get("id") or "") for kb in kbs if kb.get("id")]
+    department_ids = [
+        str(kb.get("department_id") or "")
+        for kb in kbs
+        if kb.get("department_id")
+    ]
+    ok, current_user = get_current_user(tenant_id)
+    permissions_batched = bool(ok and current_user)
+    access_details = (
+        KnowledgebaseAclService.get_effective_access_details_for_kbs(dataset_ids, current_user)
+        if permissions_batched
+        else {}
+    )
+    department_scope = (
+        KnowledgebaseDepartmentScopeService.get_scope_for_user(current_user)
+        if permissions_batched
+        else None
+    )
+    approval_reviewers = KnowledgebaseApprovalService.list_reviewers_for_departments(
+        department_ids,
+        ruoyi_token,
+    )
+    approval_reviewers.setdefault("", [])
+    return {
+        "permissions_batched": permissions_batched,
+        "access_details": access_details,
+        "department_scope": department_scope,
+        "is_platform_admin": _is_platform_admin_user(current_user),
+        "joined_tenant_ids": joined_tenant_ids,
+        "approval_reviewers": approval_reviewers,
+        "normal_role_sync": KnowledgebaseNormalRoleSyncService.refresh_statuses(dataset_ids),
+    }
+
+
 def _decorate_dataset_response(
     data: dict,
     tenant_id: str,
     ruoyi_token: str | None = None,
     approval_reviewer_cache: dict[str, list[dict]] | None = None,
+    decoration_context: dict | None = None,
 ) -> dict:
     is_owner = data.get("tenant_id") == tenant_id
     owner_id = data.get("tenant_id") or ""
@@ -103,20 +163,47 @@ def _decorate_dataset_response(
             data["nickname"] = owner_name
 
     dataset_id = data.get("id") or ""
-    access_level = "owner" if is_owner else KnowledgebaseAclService.get_effective_access_level(dataset_id, tenant_id)
-    is_department_readonly = (
-        not is_owner
-        and KnowledgebaseService.is_department_readonly_access(dataset_id, tenant_id)
-    )
-    is_admin_readonly = (
-        not is_owner
-        and UserService.is_platform_admin(tenant_id)
-        and not KnowledgebaseService.accessible(
-            dataset_id,
-            tenant_id,
-            include_admin_read_all=False,
+    if decoration_context and decoration_context.get("permissions_batched"):
+        access_details = decoration_context.get("access_details", {}).get(dataset_id, {})
+        access_level = "owner" if is_owner else access_details.get("access_level")
+        is_platform_admin = bool(decoration_context.get("is_platform_admin"))
+        has_acl_access = bool(access_level and access_level != "owner")
+        has_team_access = (
+            data.get("permission") == TenantPermission.TEAM.value
+            and owner_id in decoration_context.get("joined_tenant_ids", set())
         )
-    )
+        base_access_without_admin = is_owner or has_acl_access or has_team_access
+        department_scope = decoration_context.get("department_scope")
+        has_department_access = bool(
+            data.get("approval_status") == APPROVED
+            and department_scope
+            and department_scope.allows(data.get("department_id"))
+        )
+        is_department_readonly = (
+            not is_owner
+            and not (base_access_without_admin or is_platform_admin)
+            and has_department_access
+        )
+        is_admin_readonly = (
+            not is_owner
+            and is_platform_admin
+            and not (base_access_without_admin or has_department_access)
+        )
+    else:
+        access_level = "owner" if is_owner else KnowledgebaseAclService.get_effective_access_level(dataset_id, tenant_id)
+        is_department_readonly = (
+            not is_owner
+            and KnowledgebaseService.is_department_readonly_access(dataset_id, tenant_id)
+        )
+        is_admin_readonly = (
+            not is_owner
+            and UserService.is_platform_admin(tenant_id)
+            and not KnowledgebaseService.accessible(
+                dataset_id,
+                tenant_id,
+                include_admin_read_all=False,
+            )
+        )
     can_edit = is_owner or access_level == "editor"
     data["is_owner"] = is_owner
     data["access_level"] = access_level or "viewer"
@@ -127,7 +214,9 @@ def _decorate_dataset_response(
     data["creator"] = {"id": owner_id, "name": owner_name}
     data["creator_name"] = owner_name
     department_id = str(data.get("department_id") or "")
-    if approval_reviewer_cache is not None and department_id in approval_reviewer_cache:
+    if decoration_context and department_id in decoration_context.get("approval_reviewers", {}):
+        approval_reviewers = decoration_context["approval_reviewers"][department_id]
+    elif approval_reviewer_cache is not None and department_id in approval_reviewer_cache:
         approval_reviewers = approval_reviewer_cache[department_id]
     else:
         approval_reviewers = KnowledgebaseApprovalService.list_reviewers_for_department(
@@ -155,12 +244,21 @@ def _decorate_dataset_response(
         data["source_type"] = "shared"
         data["source_label"] = f"{shared_by_name}分享"
         data["shared_by"] = {"id": owner_id, "name": shared_by_name}
-        data["share_description"] = KnowledgebaseAclService.get_effective_share_description(
-            dataset_id,
-            tenant_id,
-        )
+        if decoration_context and decoration_context.get("permissions_batched"):
+            data["share_description"] = decoration_context.get("access_details", {}).get(dataset_id, {}).get(
+                "share_description",
+                "",
+            )
+        else:
+            data["share_description"] = KnowledgebaseAclService.get_effective_share_description(
+                dataset_id,
+                tenant_id,
+            )
     if not KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(data):
-        data["normal_role_sync"] = KnowledgebaseNormalRoleSyncService.refresh_status(data.get("id") or "")
+        if decoration_context and dataset_id in decoration_context.get("normal_role_sync", {}):
+            data["normal_role_sync"] = decoration_context["normal_role_sync"][dataset_id]
+        else:
+            data["normal_role_sync"] = KnowledgebaseNormalRoleSyncService.refresh_status(dataset_id)
     return data
 
 
@@ -190,6 +288,21 @@ def _as_response_array(value) -> list:
     if isinstance(value, (tuple, set)):
         return list(value)
     return [value]
+
+
+def _dataset_has_no_documents(kb) -> bool:
+    """Return True only when the dataset explicitly reports zero documents.
+
+    A missing/invalid ``doc_num`` is treated as unknown so legacy callers and
+    partially populated objects still go through the normal retrieval path.
+    """
+    doc_num = kb.get("doc_num") if isinstance(kb, dict) else getattr(kb, "doc_num", None)
+    if doc_num is None:
+        return False
+    try:
+        return int(doc_num) <= 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _normalize_search_result(ranks: dict, kbs: list, size: int) -> dict:
@@ -612,6 +725,7 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
     :param args: query arguments
     :return: (success, result) or (success, error_message)
     """
+    started_at = perf_counter()
     kb_id = args.get("id")
     name = args.get("name")
     page = int(args.get("page", 1))
@@ -667,11 +781,14 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
         else []
     )
 
-    if owner_ids:
-        tenant_ids = owner_ids
-    else:
-        tenants = TenantService.get_joined_tenants_by_user_id(tenant_id)
-        tenant_ids = [m["tenant_id"] for m in tenants]
+    tenants = TenantService.get_joined_tenants_by_user_id(tenant_id)
+    joined_tenant_ids = {
+        str(item.get("tenant_id") or "")
+        for item in tenants
+        if item.get("tenant_id")
+    }
+    tenant_ids = owner_ids if owner_ids else list(joined_tenant_ids)
+    query_started_at = perf_counter()
     try:
         kbs, total = KnowledgebaseService.get_list(
             tenant_ids,
@@ -695,6 +812,8 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
         )
     except ValueError as exc:
         return False, str(exc)
+    query_elapsed = perf_counter() - query_started_at
+    decoration_started_at = perf_counter()
     compatibility_kbs = [kb for kb in kbs if KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(kb)]
     if compatibility_kbs:
         kbs = [kb for kb in kbs if not KnowledgebaseNormalRoleSyncService.is_compatibility_dataset(kb)]
@@ -703,6 +822,12 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
     category_labels = {item["value"]: item["label"] for item in categories}
     users = UserService.get_by_ids([m["tenant_id"] for m in kbs])
     user_map = {m.id: m.to_dict() for m in users}
+    decoration_context = _build_dataset_list_decoration_context(
+        kbs,
+        tenant_id,
+        joined_tenant_ids,
+        ruoyi_token,
+    )
     response_data_list = []
     approval_reviewer_cache: dict[str, list[dict]] = {}
     for kb in kbs:
@@ -718,7 +843,23 @@ def list_datasets(tenant_id: str, args: dict, ruoyi_token: str | None = None):
                 tenant_id,
                 ruoyi_token,
                 approval_reviewer_cache,
+                decoration_context,
             )
+        )
+    finished_at = perf_counter()
+    elapsed = finished_at - started_at
+    decoration_elapsed = finished_at - decoration_started_at
+    if elapsed >= 0.5:
+        logging.warning(
+            "Slow dataset list: tenant_id=%s page=%s page_size=%s total=%s prepare=%.3fs query=%.3fs decorate=%.3fs elapsed=%.3fs",
+            tenant_id,
+            page,
+            page_size,
+            total,
+            query_started_at - started_at,
+            query_elapsed,
+            decoration_elapsed,
+            elapsed,
         )
     return True, {"data": response_data_list, "total": total}
 
@@ -1069,6 +1210,7 @@ def get_share_options(
                 page,
                 page_size,
                 department_id,
+                all_departments=True,
             )
             loaded_from_ruoyi = True
         except ValueError:
@@ -2366,15 +2508,56 @@ async def search_datasets(tenant_id: str, req: dict):
             return False, "NO_ACCESSIBLE_DATASET"
 
     source_kb_ids = list(kb_ids)
+    empty_source_kb_ids = [
+        str(kb.id)
+        for kb in kbs
+        if getattr(kb, "id", None) and _dataset_has_no_documents(kb)
+    ]
+    empty_source_kb_id_set = set(empty_source_kb_ids)
+    searchable_source_kb_ids = [kb_id for kb_id in source_kb_ids if kb_id not in empty_source_kb_id_set]
+    if empty_source_kb_ids:
+        logging.info(
+            "search_datasets skipping empty datasets: empty=%s requested=%s tenant=%s",
+            empty_source_kb_ids,
+            requested_kb_ids,
+            tenant_id,
+        )
+    if not searchable_source_kb_ids:
+        ranks = {
+            "chunks": [],
+            "total": 0,
+            "doc_aggs": [],
+            "labels": [],
+            "validation": {
+                "mixed_embedding": False,
+                "rerank_configured": False,
+                "unavailable_dataset_ids": [],
+            },
+        }
+        if req.get("debug"):
+            ranks["access"] = {
+                "requested_dataset_ids": requested_kb_ids,
+                "accessible_dataset_ids": source_kb_ids,
+                "filtered_dataset_ids": filtered_kb_ids,
+                "mode": "intersection",
+            }
+        return True, ranks
+
     user_ok, user = UserService.get_by_id(tenant_id)
     if not user_ok or not user:
         # Keep service-level retrieval usable for legacy callers that do not load a User.
         from types import SimpleNamespace
 
         user = SimpleNamespace(id=tenant_id, ruoyi_roles=["admin"], is_superuser=False)
-    effective = KnowledgebaseNormalRoleSyncService.resolve_effective_dataset_ids(source_kb_ids, user)
+    effective = KnowledgebaseNormalRoleSyncService.resolve_effective_dataset_ids(searchable_source_kb_ids, user)
     kb_ids = effective["dataset_ids"]
     if not kb_ids:
+        logging.warning(
+            "search_datasets found no usable datasets: requested=%s user=%s unavailable=%s",
+            searchable_source_kb_ids,
+            tenant_id,
+            effective.get("unavailable") or [],
+        )
         return False, "NO_USABLE_DATASET"
     kbs = list(KnowledgebaseService.get_by_ids(kb_ids))
     if len(kbs) != len(kb_ids):
@@ -2382,7 +2565,7 @@ async def search_datasets(tenant_id: str, req: dict):
 
     if doc_ids is not None and not isinstance(doc_ids, list):
         return False, "`doc_ids` should be a list"
-    source_doc_ids = _get_acl_doc_ids(source_kb_ids, tenant_id, doc_ids)
+    source_doc_ids = _get_acl_doc_ids(searchable_source_kb_ids, tenant_id, doc_ids)
     has_compatible_mapping = any(
         source_kb_id != effective_kb_id
         for source_kb_id, effective_kb_id in effective["mapping"].items()

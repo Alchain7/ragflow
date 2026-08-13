@@ -263,6 +263,47 @@ class KnowledgebaseNormalRoleSyncService(CommonService):
         }
 
     @classmethod
+    @DB.connection_context()
+    def refresh_statuses(cls, source_kb_ids: list[str]) -> dict[str, dict]:
+        """Refresh a page of sync statuses with one lookup for the common no-record case."""
+        source_kb_ids = list(
+            dict.fromkeys(
+                str(source_kb_id or "").strip()
+                for source_kb_id in source_kb_ids
+                if str(source_kb_id or "").strip()
+            )
+        )
+        if not source_kb_ids:
+            return {}
+
+        default_status = {
+            "status": SYNC_NOT_REQUIRED,
+            "required": False,
+            "shared_with_normal_role": False,
+        }
+        results = {source_kb_id: dict(default_status) for source_kb_id in source_kb_ids}
+        records = list(
+            cls.model.select().where(cls.model.source_kb_id.in_(source_kb_ids))
+        )
+        for record in records:
+            source_kb_id = str(record.source_kb_id)
+            if record.status == SYNC_NOT_REQUIRED:
+                results[source_kb_id] = {
+                    "status": SYNC_NOT_REQUIRED,
+                    "required": False,
+                    "shared_with_normal_role": bool(record.shared_with_normal_role),
+                    "embedding_model": record.embd_id,
+                    "parser_id": record.parser_id,
+                    "parser_config": record.parser_config or {},
+                    "source_version": record.source_version,
+                    "compatible_kb_id": record.compatible_kb_id,
+                    "error": record.error or "",
+                }
+            else:
+                results[source_kb_id] = cls.refresh_status(source_kb_id)
+        return results
+
+    @classmethod
     def preview(cls, source_kb_id: str, user, acl_items: list[dict] | None) -> dict:
         exists, kb = KnowledgebaseService.get_by_id(source_kb_id)
         if not exists:

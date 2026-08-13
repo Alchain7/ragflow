@@ -991,6 +991,23 @@ class Knowledgebase(DataBaseModel):
         db_table = "knowledgebase"
 
 
+class DepartmentStorageQuota(DataBaseModel):
+    """A storage quota shared by an explicitly selected set of departments."""
+
+    id = CharField(max_length=32, primary_key=True)
+    root_department_id = CharField(max_length=64, null=False, unique=True, index=True)
+    root_department_name = CharField(max_length=128, null=False, default="")
+    department_ids = ListField(null=False, default=list)
+    department_names = JSONField(null=False, default=dict)
+    limit_bytes = BigIntegerField(null=False, default=10 * 1024 * 1024 * 1024)
+    created_by = CharField(max_length=32, null=False, index=True)
+    updated_by = CharField(max_length=32, null=False, index=True)
+    status = CharField(max_length=1, null=False, default="1", index=True)
+
+    class Meta:
+        db_table = "department_storage_quota"
+
+
 class KnowledgebaseAcl(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     kb_id = CharField(max_length=32, null=False, help_text="Knowledgebase ID", index=True)
@@ -1138,6 +1155,55 @@ class KnowledgebaseApprovalRequest(DataBaseModel):
         indexes = (
             (("resource_type", "resource_id", "submission_no"), True),
             (("status", "department_id"), False),
+        )
+
+
+class ThirdPartyApiApplication(DataBaseModel):
+    """Credentials and request policies for an external knowledgebase client."""
+
+    id = CharField(max_length=32, primary_key=True)
+    name = CharField(max_length=128, null=False, index=True)
+    organization = CharField(max_length=128, null=False, default="", index=True)
+    client_id = CharField(max_length=64, null=False, unique=True, index=True)
+    client_secret_hash = TextField(null=False)
+    client_secret_encrypted = TextField(null=True)
+    secret_hint = CharField(max_length=16, null=False, default="")
+    bound_user_id = CharField(max_length=32, null=False, index=True)
+    bound_ruoyi_user_id = CharField(max_length=64, null=False, index=True)
+    bound_user_name = CharField(max_length=128, null=False, default="")
+    expires_at = DateTimeField(null=True, index=True)
+    ip_whitelist = ListField(null=False, default=list)
+    rate_limit_per_minute = IntegerField(null=False, default=60)
+    concurrency_limit = IntegerField(null=False, default=5)
+    enabled = BooleanField(null=False, default=True, index=True)
+    last_used_at = DateTimeField(null=True, index=True)
+    created_by = CharField(max_length=32, null=False, index=True)
+    updated_by = CharField(max_length=32, null=False, index=True)
+
+    class Meta:
+        db_table = "third_party_api_application"
+
+
+class ThirdPartyApiAuditLog(DataBaseModel):
+    """Audit trail for third-party token exchange and knowledgebase requests."""
+
+    id = CharField(max_length=32, primary_key=True)
+    application_id = CharField(max_length=32, null=False, index=True)
+    client_id = CharField(max_length=64, null=False, index=True)
+    bound_user_id = CharField(max_length=32, null=False, index=True)
+    request_id = CharField(max_length=128, null=True, index=True)
+    client_ip = CharField(max_length=64, null=False, default="", index=True)
+    method = CharField(max_length=16, null=False, default="")
+    path = CharField(max_length=512, null=False, default="", index=True)
+    status_code = IntegerField(null=False, default=200, index=True)
+    success = BooleanField(null=False, default=True, index=True)
+    duration_ms = IntegerField(null=False, default=0)
+    error_message = TextField(null=True)
+
+    class Meta:
+        db_table = "third_party_api_audit_log"
+        indexes = (
+            (("application_id", "create_time"), False),
         )
 
 
@@ -2147,6 +2213,7 @@ def migrate_db():
     alter_db_add_column(migrator, "knowledgebase_approval_reviewer", "explicit_scopes", BooleanField(null=False, default=False, index=True, help_text="Whether approval departments are defined only by scope rows"))
     alter_db_add_column(migrator, "knowledgebase_acl", "share_description", TextField(null=True, default="", help_text="Description shown to share recipients"))
     alter_db_add_column(migrator, "tenant_model_grant", "share_description", TextField(null=True, default="", help_text="Description shown to share recipients"))
+    alter_db_add_column(migrator, "third_party_api_application", "client_secret_encrypted", TextField(null=True, help_text="Encrypted recoverable client secret"))
     alter_db_add_column(migrator, "api_token", "beta", CharField(max_length=255, null=True, index=True))
     alter_db_add_column(migrator, "task", "digest", TextField(null=True, help_text="task digest", default=""))
     alter_db_add_column(migrator, "task", "chunk_ids", LongTextField(null=True, help_text="chunk ids", default=""))

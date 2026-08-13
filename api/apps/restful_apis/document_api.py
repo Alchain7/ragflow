@@ -557,9 +557,8 @@ async def _upload_web_document(
     try:
         doc = await thread_pool_exec(
             KnowledgeStorageQuotaService.run_with_quota,
-            kb.tenant_id,
+            kb.department_id or department_fields.get("department_id", ""),
             len(blob),
-            ruoyi_token,
             lambda: _store_web_document(dataset_id, kb, tenant_id, department_fields, name, blob),
         )
         approval = await thread_pool_exec(
@@ -736,9 +735,8 @@ async def _upload_local_documents(
     try:
         err, files = await thread_pool_exec(
             KnowledgeStorageQuotaService.run_with_quota,
-            kb.tenant_id,
+            kb.department_id or department_fields.get("department_id", ""),
             incoming_bytes,
-            ruoyi_token,
             upload_operation,
         )
     except ExcelRowLimitExceededError as exc:
@@ -791,6 +789,26 @@ def _get_upload_file_size(file_obj) -> int:
 def _knowledge_storage_quota_error_response(exc: KnowledgeStorageQuotaError):
     data = exc.status.to_dict() if isinstance(exc, KnowledgeStorageQuotaExceededError) else None
     return get_result(code=RetCode.DATA_ERROR, message=str(exc), data=data)
+
+
+def _resolve_documents_for_deletion(dataset_id, doc_ids):
+    _, duplicate_messages = check_duplicate_ids(doc_ids, "document")
+    unique_doc_ids = list(dict.fromkeys(doc_ids))
+    requested_documents = {
+        doc.id: doc for doc in DocumentService.get_by_ids(unique_doc_ids)
+    }
+    foreign_ids = [
+        doc_id
+        for doc_id, doc in requested_documents.items()
+        if doc.kb_id != dataset_id
+    ]
+    missing_ids = [
+        doc_id for doc_id in unique_doc_ids if doc_id not in requested_documents
+    ]
+    existing_ids = [
+        doc_id for doc_id in unique_doc_ids if doc_id in requested_documents
+    ]
+    return existing_ids, missing_ids, foreign_ids, duplicate_messages
 
 
 @manager.route("/datasets/<dataset_id>/documents", methods=["GET"])  # noqa: F821
@@ -1297,28 +1315,42 @@ async def delete_documents(tenant_id, dataset_id):
         if delete_all:
             doc_ids = [doc.id for doc in DocumentService.query(kb_id=dataset_id)]
 
-        dataset_doc_ids = {doc.id for doc in DocumentService.query(kb_id=dataset_id)}
-        invalid_ids = [doc_id for doc_id in doc_ids if doc_id not in dataset_doc_ids]
-        if invalid_ids:
+        # Deleting documents is idempotent: a retry may contain IDs removed by
+        # an earlier/concurrent request. Missing IDs are therefore ignored,
+        # while IDs that still exist in another dataset remain a hard error.
+        doc_ids, missing_ids, foreign_ids, duplicate_messages = (
+            _resolve_documents_for_deletion(dataset_id, doc_ids)
+        )
+        if duplicate_messages:
+            logging.warning("duplicate_messages:%s", duplicate_messages)
+
+        if foreign_ids:
             return get_error_data_result(
-                message=f"These documents do not belong to dataset {dataset_id} or Document not found: {', '.join(invalid_ids)}"
+                message=f"These documents do not belong to dataset {dataset_id}: {', '.join(foreign_ids)}"
             )
 
-        # make sure each id is unique
-        unique_doc_ids, duplicate_messages = check_duplicate_ids(doc_ids, "document")
-        if duplicate_messages:
-            logging.warning(f"duplicate_messages:{duplicate_messages}")
-        else:
-            doc_ids = unique_doc_ids
+        if missing_ids:
+            logging.info(
+                "Ignoring documents already deleted from dataset %s: %s",
+                dataset_id,
+                ", ".join(missing_ids),
+            )
+        if not doc_ids:
+            return get_result(data={"deleted": 0, "skipped_missing": len(missing_ids)})
 
         _, kb = KnowledgebaseService.get_by_id(dataset_id)
         # Resource cleanup must use the knowledge base owner's file tree.
-        errors = await thread_pool_exec(FileService.delete_docs, doc_ids, kb.tenant_id)
+        errors = await thread_pool_exec(
+            FileService.delete_docs,
+            doc_ids,
+            kb.tenant_id,
+            True,
+        )
 
         if errors:
             return get_error_data_result(message=str(errors))
 
-        return get_result(data={"deleted": len(doc_ids)})
+        return get_result(data={"deleted": len(doc_ids), "skipped_missing": len(missing_ids)})
     except Exception as e:
         logging.exception(e)
         return get_error_data_result(message="Internal server error")
@@ -1583,27 +1615,28 @@ async def ingest(tenant_id):
         logging.exception("document ingest/run failed")
         return server_error_response(e)
 
-def _run_sync(user_id:str, req):
+def _run_sync(user_id: str, req):
+    authorized_documents = []
     for doc_id in req["doc_ids"]:
+        e, doc = DocumentService.get_by_id(doc_id)
+        if not e:
+            return RetCode.DATA_ERROR, "Document not found!"
+        if not KnowledgebaseService.editable(doc.kb_id, user_id):
+            return RetCode.AUTHENTICATION_ERROR, "您没有该知识库的编辑权限，无法执行文档解析操作。"
         doc_tenant_id = DocumentService.get_tenant_id(doc_id)
-        if not doc_tenant_id or doc_tenant_id != user_id:
-            return RetCode.AUTHENTICATION_ERROR, "No authorization."
+        if not doc_tenant_id:
+            return RetCode.DATA_ERROR, "Tenant not found!"
+        authorized_documents.append((doc, doc_tenant_id))
 
     kb_table_num_map = {}
-    for doc_id in req["doc_ids"]:
+    for doc, doc_tenant_id in authorized_documents:
+        doc_id = doc.id
         info = {"run": str(req["run"]), "progress": 0}
         rerun_with_delete = str(req["run"]) == TaskStatus.RUNNING.value and req.get("delete", False)
         if rerun_with_delete:
             info["progress_msg"] = ""
             info["chunk_num"] = 0
             info["token_num"] = 0
-
-        doc_tenant_id = DocumentService.get_tenant_id(doc_id)
-        if not doc_tenant_id:
-            return RetCode.DATA_ERROR, "Tenant not found!"
-        e, doc = DocumentService.get_by_id(doc_id)
-        if not e:
-            return RetCode.DATA_ERROR, "Document not found!"
 
         if str(req["run"]) == TaskStatus.CANCEL.value:
             tasks = list(TaskService.query(doc_id=doc_id))
