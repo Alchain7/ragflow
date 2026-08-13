@@ -593,11 +593,22 @@ class KnowledgebaseService(CommonService):
         if shared_by_ids:
             kbs = kbs.where(cls.model.tenant_id.in_(shared_by_ids))
 
-        visibility_filter = cls._visibility_and_status_filter(
-            joined_tenant_ids,
-            user_id,
-            include_admin_read_all=source_scope != "shared",
-        )
+        if source_scope == "shared":
+            # "Shared with me" is an ACL-specific view. Do not reuse the broad
+            # visibility filter here: platform-admin and department read-only
+            # access make datasets visible, but neither represents an explicit
+            # share to the current user.
+            shared_kb_query = KnowledgebaseAclService.accessible_kb_id_query(user_id)
+            visibility_filter = cls.model.status == StatusEnum.VALID.value
+            if shared_kb_query is None:
+                visibility_filter = visibility_filter & cls.model.id.in_([])
+            else:
+                visibility_filter = visibility_filter & cls.model.id.in_(shared_kb_query)
+        else:
+            visibility_filter = cls._visibility_and_status_filter(
+                joined_tenant_ids,
+                user_id,
+            )
         if source_scope == "shared_out":
             visibility_filter = visibility_filter | cls.model.id.in_(KnowledgebaseAclService.shared_out_kb_id_query(user_id))
         kbs = kbs.where(visibility_filter)
