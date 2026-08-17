@@ -39,6 +39,7 @@ from api.db.services.knowledgebase_approval_service import (
 from api.db.services.knowledgebase_department_scope_service import KnowledgebaseDepartmentScopeService
 from api.db.services.knowledgebase_normal_role_sync_service import KnowledgebaseNormalRoleSyncService
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_usage_service import KnowledgebaseUsageService
 from api.db.services.connector_service import Connector2KbService
 from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, TaskService
 from api.db.services.user_service import TenantService, UserService, UserTenantService
@@ -2458,6 +2459,7 @@ async def search_datasets(tenant_id: str, req: dict):
     from rag.app.tag import label_question
     from rag.prompts.generator import cross_languages, keyword_extraction
 
+    usage_started = perf_counter()
     requested_kb_ids = list(dict.fromkeys(req.get("dataset_ids", [])))
     unapproved_kb_ids = [
         dataset_id for dataset_id in requested_kb_ids
@@ -2541,6 +2543,16 @@ async def search_datasets(tenant_id: str, req: dict):
                 "filtered_dataset_ids": filtered_kb_ids,
                 "mode": "intersection",
             }
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=source_kb_ids,
+            caller_user_id=tenant_id,
+            query_text=question,
+            result=ranks,
+            source=req.get("_usage_source") or "knowledge_search",
+            duration_ms=(perf_counter() - usage_started) * 1000,
+            request_id=req.get("_usage_request_id") or "",
+            session_id=req.get("search_id") or "",
+        )
         return True, ranks
 
     user_ok, user = UserService.get_by_id(tenant_id)
@@ -2751,5 +2763,19 @@ async def search_datasets(tenant_id: str, req: dict):
             "filtered_dataset_ids": filtered_kb_ids,
             "mode": "intersection",
         }
+
+    await KnowledgebaseUsageService.safe_record_retrieval(
+        kb_ids=source_kb_ids,
+        caller_user_id=tenant_id,
+        query_text=question,
+        result=ranks,
+        source=req.get("_usage_source") or "knowledge_search",
+        duration_ms=(perf_counter() - usage_started) * 1000,
+        request_id=req.get("_usage_request_id") or search_id,
+        session_id=search_id,
+        effective_mapping=effective.get("mapping") or {},
+        embedding_model=",".join(sorted({str(kb.embd_id or "") for kb in kbs if kb.embd_id})),
+        rerank_model=rerank_id or "",
+    )
 
     return True, ranks

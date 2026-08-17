@@ -1207,6 +1207,137 @@ class ThirdPartyApiAuditLog(DataBaseModel):
         )
 
 
+class KnowledgebaseUsageLog(DataBaseModel):
+    """One lightweight usage record per knowledgebase and retrieval request."""
+
+    id = CharField(max_length=32, primary_key=True)
+    request_id = CharField(max_length=128, null=False, index=True)
+    session_id = CharField(max_length=128, null=True, index=True)
+    kb_id = CharField(max_length=32, null=False, index=True)
+    kb_name = CharField(max_length=128, null=False, default="", index=True)
+    kb_owner_id = CharField(max_length=32, null=False, index=True)
+    kb_owner_name = CharField(max_length=128, null=False, default="")
+    kb_department_id = CharField(max_length=64, null=True, index=True)
+    kb_department_name = CharField(max_length=128, null=True)
+    kb_category = CharField(max_length=64, null=False, default="", index=True)
+    caller_user_id = CharField(max_length=32, null=True, index=True)
+    caller_ruoyi_user_id = CharField(max_length=64, null=True, index=True)
+    caller_name = CharField(max_length=128, null=False, default="", index=True)
+    caller_department_id = CharField(max_length=64, null=True, index=True)
+    caller_department_name = CharField(max_length=128, null=True)
+    source = CharField(max_length=32, null=False, default="chat", index=True)
+    query_text = TextField(null=True)
+    status = CharField(max_length=16, null=False, default="success", index=True)
+    hit_count = IntegerField(null=False, default=0, index=True)
+    matched_document_ids = ListField(null=False, default=list)
+    matched_document_names = ListField(null=False, default=list)
+    latency_ms = IntegerField(null=False, default=0, index=True)
+    embedding_model = CharField(max_length=256, null=True, index=True)
+    rerank_model = CharField(max_length=256, null=True, index=True)
+    error_message = TextField(null=True)
+
+    class Meta:
+        db_table = "knowledgebase_usage_log"
+        indexes = (
+            (("kb_id", "create_time"), False),
+            (("kb_owner_id", "create_time"), False),
+            (("source", "create_time"), False),
+        )
+
+
+class KnowledgebaseUsageAccessAudit(DataBaseModel):
+    """Audit trail for administrators reading detailed usage records."""
+
+    id = CharField(max_length=32, primary_key=True)
+    viewer_user_id = CharField(max_length=32, null=False, index=True)
+    viewer_ruoyi_user_id = CharField(max_length=64, null=True, index=True)
+    viewer_name = CharField(max_length=128, null=False, default="")
+    kb_id = CharField(max_length=32, null=True, index=True)
+    action = CharField(max_length=32, null=False, default="view_details", index=True)
+    filters = JSONField(null=False, default=dict)
+
+    class Meta:
+        db_table = "knowledgebase_usage_access_audit"
+        indexes = (
+            (("viewer_user_id", "create_time"), False),
+        )
+
+
+class UserFeedback(DataBaseModel):
+    """User-submitted product feedback and its handling lifecycle."""
+
+    id = CharField(max_length=32, primary_key=True)
+    user_id = CharField(max_length=32, null=False, index=True)
+    ruoyi_user_id = CharField(max_length=64, null=True, index=True)
+    user_name = CharField(max_length=128, null=False, default="")
+    department_id = CharField(max_length=64, null=True, index=True)
+    department_name = CharField(max_length=128, null=True)
+    target_type = CharField(
+        max_length=32,
+        null=False,
+        help_text="knowledgebase|agent|other",
+        index=True,
+    )
+    target_id = CharField(max_length=128, null=True, index=True)
+    target_name = CharField(max_length=256, null=False, default="")
+    category = CharField(max_length=32, null=False, index=True)
+    title = CharField(max_length=200, null=False)
+    content = TextField(null=False)
+    contact = CharField(max_length=128, null=True)
+    source_path = CharField(max_length=512, null=True)
+    feedback_status = CharField(
+        max_length=16,
+        null=False,
+        default="pending",
+        help_text="pending|processing|resolved|closed",
+        index=True,
+    )
+    priority = CharField(
+        max_length=16,
+        null=False,
+        default="normal",
+        help_text="low|normal|high|urgent",
+        index=True,
+    )
+    admin_reply = TextField(null=True)
+    handler_id = CharField(max_length=32, null=True, index=True)
+    handler_name = CharField(max_length=128, null=True)
+    handled_at = DateTimeField(null=True, index=True)
+
+    class Meta:
+        db_table = "user_feedback"
+        indexes = (
+            (("user_id", "create_time"), False),
+            (("feedback_status", "priority", "create_time"), False),
+        )
+
+
+class UserFeedbackMessage(DataBaseModel):
+    """A single message in a user feedback conversation."""
+
+    id = CharField(max_length=32, primary_key=True)
+    feedback_id = CharField(max_length=32, null=False, index=True)
+    sequence = IntegerField(null=False, default=0)
+    sender_id = CharField(max_length=32, null=False, index=True)
+    sender_name = CharField(max_length=128, null=False, default="")
+    sender_role = CharField(
+        max_length=16,
+        null=False,
+        help_text="user|admin",
+        index=True,
+    )
+    content = TextField(null=False)
+    read_at = DateTimeField(null=True, index=True)
+
+    class Meta:
+        db_table = "user_feedback_message"
+        indexes = (
+            (("feedback_id", "sequence"), True),
+            (("feedback_id", "create_time"), False),
+            (("sender_role", "read_at"), False),
+        )
+
+
 class File(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     parent_id = CharField(max_length=32, null=False, help_text="parent folder id", index=True)

@@ -14,6 +14,7 @@
 #  limitations under the License.
 #
 import logging
+from time import perf_counter
 
 from quart import jsonify, request
 from werkzeug.exceptions import BadRequest as WerkzeugBadRequest
@@ -27,6 +28,7 @@ from api.db.services.document_service import DocumentService
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_usage_service import KnowledgebaseUsageService
 from api.db.services.llm_service import LLMBundle
 from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type, get_model_config_from_provider_instance_with_fallback
 from common.metadata_utils import meta_filter, convert_conditions
@@ -239,6 +241,7 @@ async def retrieval(tenant_id):
         )
     question = req["query"]
     kb_id = req["knowledge_id"]
+    usage_started = perf_counter()
     use_kg = req.get("use_kg", False)
     try:
         _, similarity_threshold, top = _parse_retrieval_options(req.get("retrieval_setting", {}))
@@ -290,6 +293,17 @@ async def retrieval(tenant_id):
         )
         ranks["chunks"] = settings.retriever.retrieval_by_children(ranks["chunks"], [tenant_id])
 
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=[kb_id],
+            caller_user_id=tenant_id,
+            query_text=question,
+            result=ranks,
+            source="dify",
+            duration_ms=(perf_counter() - usage_started) * 1000,
+            request_id=request.headers.get("X-Request-ID") or "",
+            embedding_model=kb.embd_id or "",
+        )
+
         if use_kg:
             model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.CHAT)
             ck = await settings.kg_retriever.retrieval(question,
@@ -323,6 +337,17 @@ async def retrieval(tenant_id):
 
         return jsonify({"records": records})
     except Exception as e:
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=[kb_id],
+            caller_user_id=tenant_id,
+            query_text=question,
+            result=None,
+            source="dify",
+            duration_ms=(perf_counter() - usage_started) * 1000,
+            status="failed",
+            error_message=str(e),
+            request_id=request.headers.get("X-Request-ID") or "",
+        )
         if "not_found" in str(e):
             return build_error_result(
                 message='No chunk found! Check the chunk status please!',

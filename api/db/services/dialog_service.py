@@ -34,6 +34,7 @@ from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.knowledgebase_acl_service import KnowledgebaseAclService
 from api.db.services.knowledgebase_normal_role_sync_service import KnowledgebaseNormalRoleSyncService
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_usage_service import KnowledgebaseUsageService
 from api.db.services.langfuse_service import TenantLangfuseService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.user_service import UserService
@@ -803,6 +804,19 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                         len(effective_kb_ids),
                     )
                 _enrich_chunks_with_document_metadata(ans["reference"]["chunks"], metadata_fields)
+            await KnowledgebaseUsageService.safe_record_retrieval(
+                kb_ids=source_kb_ids,
+                caller_user_id=kwargs.get("user_id") or kwargs.get("tenant_id") or dialog.tenant_id,
+                query_text=questions[-1],
+                result=ans.get("reference") or {},
+                source="chat",
+                duration_ms=(timer() - chat_start_ts) * 1000,
+                request_id=kwargs.get("request_id") or session_id or uuid.uuid4().hex,
+                session_id=session_id or "",
+                effective_mapping=effective_kb_mapping,
+                embedding_model=",".join(sorted({str(kb.embd_id or "") for kb in kbs if kb.embd_id})),
+                rerank_model=getattr(dialog, "rerank_id", "") or "",
+            )
             yield ans
             return
         else:
@@ -859,6 +873,24 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
     thought = ""
     kbinfos = {"total": 0, "chunks": [], "doc_aggs": []}
     knowledges = []
+    usage_started = timer()
+
+    async def record_usage(status="success", error_message=""):
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=source_kb_ids,
+            caller_user_id=kwargs.get("user_id") or kwargs.get("tenant_id") or dialog.tenant_id,
+            query_text=" ".join(questions),
+            result=kbinfos if status == "success" else None,
+            source="chat",
+            duration_ms=(timer() - usage_started) * 1000,
+            status=status,
+            error_message=error_message,
+            request_id=kwargs.get("request_id") or session_id or uuid.uuid4().hex,
+            session_id=session_id or "",
+            effective_mapping=effective_kb_mapping,
+            embedding_model=",".join(sorted({str(kb.embd_id or "") for kb in kbs if kb.embd_id})),
+            rerank_model=getattr(dialog, "rerank_id", "") or "",
+        )
 
     if "knowledge" in param_keys:
         logging.debug("Proceeding with retrieval")
@@ -902,38 +934,43 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             await task
 
         else:
-            if mixed_embedding:
-                kbinfos, _ = await retrieve_by_embedding_groups(
-                    retriever,
-                    " ".join(questions),
-                    kbs,
-                    1,
-                    dialog.top_n,
-                    dialog.similarity_threshold,
-                    dialog.vector_similarity_weight,
-                    doc_ids=attachments,
-                    top=dialog.top_k,
-                    aggs=True,
-                    rerank_mdl=rerank_mdl,
-                    rank_feature=label_question(" ".join(questions), kbs),
-                )
-            elif embd_mdl:
-                kbinfos = await _retrieve_with_optional_rerank(
-                    retriever,
-                    " ".join(questions),
-                    embd_mdl,
-                    tenant_ids,
-                    effective_kb_ids,
-                    1,
-                    dialog.top_n,
-                    dialog.similarity_threshold,
-                    dialog.vector_similarity_weight,
-                    doc_ids=attachments,
-                    top=dialog.top_k,
-                    aggs=True,
-                    rerank_mdl=rerank_mdl,
-                    rank_feature=label_question(" ".join(questions), kbs),
-                )
+            try:
+                if mixed_embedding:
+                    kbinfos, _ = await retrieve_by_embedding_groups(
+                        retriever,
+                        " ".join(questions),
+                        kbs,
+                        1,
+                        dialog.top_n,
+                        dialog.similarity_threshold,
+                        dialog.vector_similarity_weight,
+                        doc_ids=attachments,
+                        top=dialog.top_k,
+                        aggs=True,
+                        rerank_mdl=rerank_mdl,
+                        rank_feature=label_question(" ".join(questions), kbs),
+                    )
+                elif embd_mdl:
+                    kbinfos = await _retrieve_with_optional_rerank(
+                        retriever,
+                        " ".join(questions),
+                        embd_mdl,
+                        tenant_ids,
+                        effective_kb_ids,
+                        1,
+                        dialog.top_n,
+                        dialog.similarity_threshold,
+                        dialog.vector_similarity_weight,
+                        doc_ids=attachments,
+                        top=dialog.top_k,
+                        aggs=True,
+                        rerank_mdl=rerank_mdl,
+                        rank_feature=label_question(" ".join(questions), kbs),
+                    )
+            except Exception as exc:
+                await record_usage("failed", str(exc))
+                raise
+            if embd_mdl and not mixed_embedding:
                 if prompt_config.get("toc_enhance"):
                     cks = await retriever.retrieval_by_toc(" ".join(questions), kbinfos["chunks"], tenant_ids, chat_mdl, dialog.top_n)
                     if cks:
@@ -948,6 +985,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                 ck = await settings.kg_retriever.retrieval(" ".join(questions), tenant_ids, effective_kb_ids, embd_mdl, chat_mdl)
                 if ck["content_with_weight"]:
                     kbinfos["chunks"].insert(0, ck)
+        await record_usage()
 
     if include_reference_metadata:
         logging.debug(

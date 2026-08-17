@@ -18,6 +18,7 @@ import json
 import re
 
 import logging
+from time import perf_counter
 
 from quart import Response, request
 
@@ -30,6 +31,7 @@ from api.db.services.conversation_service import async_iframe_completion as ifra
 from api.db.services.dialog_service import DialogService, async_ask, gen_mindmap
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_usage_service import KnowledgebaseUsageService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.user_service import TenantService
 from common.metadata_utils import apply_meta_data_filter
@@ -393,6 +395,7 @@ async def retrieval_test_embedded(tenant_id=None):
             _question += await keyword_extraction(chat_mdl, _question)
 
         labels = label_question(_question, [kb])
+        usage_started = perf_counter()
         ranks = await settings.retriever.retrieval(
             _question, embd_mdl, tenant_ids, kb_ids, page, size, similarity_threshold, vector_similarity_weight, top,
             local_doc_ids, rerank_mdl=rerank_mdl, highlight=req.get("highlight"), rank_feature=labels
@@ -412,6 +415,18 @@ async def retrieval_test_embedded(tenant_id=None):
             enrich_chunks_with_document_metadata(ranks["chunks"], metadata_fields)
 
         ranks["labels"] = labels
+
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=kb_ids,
+            caller_user_id=tenant_id,
+            query_text=_question,
+            result=ranks,
+            source="search_api",
+            duration_ms=(perf_counter() - usage_started) * 1000,
+            request_id=request.headers.get("X-Request-ID") or "",
+            embedding_model=kb.embd_id or "",
+            rerank_model=rerank_id or "",
+        )
 
         return get_json_result(data=ranks)
 

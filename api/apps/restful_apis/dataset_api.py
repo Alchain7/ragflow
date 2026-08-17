@@ -50,6 +50,7 @@ from api.apps.services.knowledge_storage_quota_service import (
     KnowledgeStorageQuotaService,
 )
 from api.db.services.knowledgebase_approval_service import KnowledgebaseApprovalService
+from api.db.services.knowledgebase_usage_service import KnowledgebaseUsageService
 from common.misc_utils import thread_pool_exec
 
 
@@ -156,6 +157,118 @@ def _approval_int_arg(name: str):
 
 def _approval_bool_arg(name: str) -> bool:
     return str(request.args.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _usage_query_args():
+    page = max(1, int(request.args.get("page") or 1))
+    page_size = max(1, min(100, int(request.args.get("page_size") or 20)))
+    return {
+        "date_from": request.args.get("date_from") or "",
+        "date_to": request.args.get("date_to") or "",
+        "source": request.args.get("source") or "",
+        "status": request.args.get("status") or "",
+        "keyword": request.args.get("keyword") or "",
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@manager.route("/datasets/usage/summary", methods=["GET"])  # noqa: F821
+@login_required
+async def get_global_knowledgebase_usage_summary():
+    """Return global knowledgebase invocation metrics and ranking for administrators."""
+    user = _current_user_object()
+    if not KnowledgebaseUsageService.is_admin(user):
+        return get_error_data_result(
+            message="Only administrators can view global knowledgebase usage analytics.",
+            code=RetCode.AUTHENTICATION_ERROR,
+        )
+    try:
+        return get_result(
+            data=await thread_pool_exec(
+                KnowledgebaseUsageService.get_global_summary,
+                **_usage_query_args(),
+            )
+        )
+    except (TypeError, ValueError) as exc:
+        return get_error_argument_result(str(exc))
+    except Exception:
+        logging.exception("Failed to load global knowledgebase usage summary")
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/usage/summary", methods=["GET"])  # noqa: F821
+@login_required
+async def get_knowledgebase_usage_summary(dataset_id):
+    """Return count-only usage metrics to owners and the same summary to administrators."""
+    user = _current_user_object()
+    if not KnowledgebaseUsageService.can_view_summary(user, dataset_id):
+        return get_error_data_result(
+            message="Only the knowledgebase owner or an administrator can view usage statistics.",
+            code=RetCode.AUTHENTICATION_ERROR,
+        )
+    try:
+        args = _usage_query_args()
+        data = await thread_pool_exec(
+            KnowledgebaseUsageService.get_dataset_summary,
+            dataset_id,
+            date_from=args["date_from"],
+            date_to=args["date_to"],
+            source=args["source"],
+            status=args["status"],
+        )
+        can_view_details = KnowledgebaseUsageService.is_admin(user)
+        data["can_view_details"] = can_view_details
+        if not can_view_details:
+            data["metrics"] = {
+                "total_calls": int((data.get("metrics") or {}).get("total_calls") or 0)
+            }
+            data["trend"] = [
+                {
+                    "date": item.get("date") or "",
+                    "call_count": int(item.get("call_count") or 0),
+                }
+                for item in data.get("trend") or []
+            ]
+        return get_result(data=data)
+    except LookupError as exc:
+        return get_error_data_result(message=str(exc))
+    except (TypeError, ValueError) as exc:
+        return get_error_argument_result(str(exc))
+    except Exception:
+        logging.exception("Failed to load knowledgebase usage summary: kb_id=%s", dataset_id)
+        return get_error_data_result(message="Internal server error")
+
+
+@manager.route("/datasets/<dataset_id>/usage/logs", methods=["GET"])  # noqa: F821
+@login_required
+async def list_knowledgebase_usage_logs(dataset_id):
+    """Return sensitive invocation details to administrators and audit the read."""
+    user = _current_user_object()
+    if not KnowledgebaseUsageService.is_admin(user):
+        return get_error_data_result(
+            message="Only administrators can view detailed knowledgebase invocation records.",
+            code=RetCode.AUTHENTICATION_ERROR,
+        )
+    try:
+        args = _usage_query_args()
+        data = await thread_pool_exec(
+            KnowledgebaseUsageService.list_dataset_logs,
+            dataset_id,
+            **args,
+        )
+        await thread_pool_exec(
+            KnowledgebaseUsageService.record_detail_access,
+            user,
+            dataset_id,
+            args,
+        )
+        return get_result(data=data)
+    except (TypeError, ValueError) as exc:
+        return get_error_argument_result(str(exc))
+    except Exception:
+        logging.exception("Failed to load knowledgebase usage logs: kb_id=%s", dataset_id)
+        return get_error_data_result(message="Internal server error")
 
 
 @manager.route("/datasets/approval/config-admins", methods=["GET"])  # noqa: F821
@@ -1117,13 +1230,25 @@ async def search_datasets(tenant_id):
     req, err = await validate_and_parse_json_request(request, SearchDatasetsReq)
     if err is not None:
         return _retrieval_error(40001, "INVALID_REQUEST", err, 400, False)
+    request_id = _retrieval_request_id()
+    req["_usage_source"] = "knowledge_search"
+    req["_usage_request_id"] = request_id
     try:
         success, result = await dataset_api_service.search_datasets(tenant_id, req)
         if success:
             return _retrieval_success(result)
         return _retrieval_service_error(result)
     except Exception as e:
-        request_id = _retrieval_request_id()
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=req.get("dataset_ids") or [],
+            caller_user_id=tenant_id,
+            query_text=req.get("question") or "",
+            result=None,
+            source="knowledge_search",
+            status="failed",
+            error_message=str(e),
+            request_id=request_id,
+        )
         logging.exception("Multi-dataset retrieval failed: request_id=%s", request_id)
         return _retrieval_exception_error(e, request_id=request_id)
 
@@ -1145,13 +1270,25 @@ async def search(tenant_id, dataset_id):
     if err is not None:
         return _retrieval_error(40001, "INVALID_REQUEST", err, 400, False)
     req['dataset_ids'] = [dataset_id]
+    request_id = _retrieval_request_id()
+    req["_usage_source"] = "retrieval_test"
+    req["_usage_request_id"] = request_id
     try:
         success, result = await dataset_api_service.search_datasets(tenant_id, req)
         if success:
             return _retrieval_success(result)
         return _retrieval_service_error(result)
     except Exception as e:
-        request_id = _retrieval_request_id()
+        await KnowledgebaseUsageService.safe_record_retrieval(
+            kb_ids=[dataset_id],
+            caller_user_id=tenant_id,
+            query_text=req.get("question") or "",
+            result=None,
+            source="retrieval_test",
+            status="failed",
+            error_message=str(e),
+            request_id=request_id,
+        )
         logging.exception("Single-dataset retrieval failed: request_id=%s", request_id)
         return _retrieval_exception_error(e, request_id=request_id)
 

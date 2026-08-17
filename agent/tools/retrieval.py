@@ -18,12 +18,14 @@ from functools import partial
 import json
 import os
 import re
+from time import perf_counter
 from abc import ABC
 from agent.tools.base import ToolParamBase, ToolBase, ToolMeta
 from common.constants import LLMType
 from api.db.services.doc_metadata_service import DocMetadataService
 from common.metadata_utils import apply_meta_data_filter
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.knowledgebase_usage_service import KnowledgebaseUsageService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.memory_service import MemoryService
 from api.db.joint_services import memory_message_service
@@ -197,6 +199,7 @@ class Retrieval(ToolBase, ABC):
 
         if kbs:
             query = re.sub(r"^user[:：\s]*", "", query, flags=re.IGNORECASE)
+            usage_started = perf_counter()
             kbinfos = await settings.retriever.retrieval(
                 query,
                 embd_mdl,
@@ -252,6 +255,18 @@ class Retrieval(ToolBase, ABC):
                 ck["content"] = ck["content_with_weight"]
                 del ck["content_with_weight"]
                 kbinfos["chunks"].insert(0, ck)
+
+        if kbs:
+            await KnowledgebaseUsageService.safe_record_retrieval(
+                kb_ids=filtered_kb_ids,
+                caller_user_id=self._canvas.get_tenant_id(),
+                query_text=query,
+                result=kbinfos,
+                source="agent",
+                duration_ms=(perf_counter() - usage_started) * 1000,
+                embedding_model=embd_nms[0] if embd_nms else "",
+                rerank_model=self._param.rerank_id or "",
+            )
 
         for ck in kbinfos["chunks"]:
             if "vector" in ck:
