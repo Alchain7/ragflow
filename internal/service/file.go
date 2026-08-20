@@ -655,8 +655,8 @@ func (s *FileService) deleteDocumentFromEngine(ctx context.Context, doc *entity.
 		return nil
 	}
 
-	// Build index name: ragflow_<tenant_id>_<kb_id>
-	indexName := fmt.Sprintf("ragflow_%s_%s", tenantID, doc.KbID)
+	// Build the per-KB index name inside the configured document namespace.
+	indexName := fmt.Sprintf("%s_%s", utility.ChunkIndexName(tenantID), doc.KbID)
 
 	// Delete document from engine with timeout
 	reqCtx, cancel := context.WithTimeout(ctx, 300*time.Second)

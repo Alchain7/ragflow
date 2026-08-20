@@ -555,7 +555,7 @@ func (s *DocumentService) deleteDocEngineData(docID, tenantID, kbID string) {
 		return
 	}
 	ctx := context.Background()
-	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	indexName := utility.ChunkIndexName(tenantID)
 	if _, delErr := s.docEngine.DeleteChunks(ctx, map[string]interface{}{"doc_id": docID}, indexName, kbID); delErr != nil {
 		common.Logger.Warn(fmt.Sprintf("deleteDocEngineData: failed to delete chunks for %s: %v", docID, delErr))
 	}

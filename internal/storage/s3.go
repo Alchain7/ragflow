@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"ragflow/internal/server"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -42,8 +43,13 @@ type S3Storage struct {
 
 // NewS3Storage creates a new S3 storage instance
 func NewS3Storage(config *server.S3Config) (*S3Storage, error) {
+	if config == nil {
+		return nil, fmt.Errorf("S3 config is required")
+	}
 	storage := &S3Storage{
-		config: config,
+		config:     config,
+		bucket:     config.Bucket,
+		prefixPath: strings.Trim(config.PrefixPath, "/"),
 	}
 
 	if err := storage.connect(); err != nil {
@@ -84,6 +90,11 @@ func (s *S3Storage) connect() error {
 	if s.config.EndpointURL != "" {
 		clientOpts = append(clientOpts, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(s.config.EndpointURL)
+		})
+	}
+	if strings.EqualFold(s.config.AddressingStyle, "path") {
+		clientOpts = append(clientOpts, func(o *s3.Options) {
+			o.UsePathStyle = true
 		})
 	}
 

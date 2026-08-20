@@ -702,7 +702,7 @@ func (s *Service) DeleteUser(username string) (*DeleteUserResult, error) {
 		result.LangfuseCount = 0
 		result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted %d langfuse records.", result.LangfuseCount))
 
-		metadataTableName := fmt.Sprintf("ragflow_doc_meta_%s", ownedTenantID[:32])
+		metadataTableName := utility.DocMetaIndexName(ownedTenantID[:32])
 		result.MetadataTable = metadataTableName
 		result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted metadata table %s.", metadataTableName))
 

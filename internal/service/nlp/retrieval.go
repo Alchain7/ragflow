@@ -25,6 +25,7 @@ import (
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
 	"ragflow/internal/entity/models"
+	"ragflow/internal/utility"
 	"sort"
 	"strings"
 
@@ -1073,7 +1074,7 @@ func (s *RetrievalService) PruneDeletedChunks(result *RetrievalSearchResult) (*R
 func buildIndexNames(tenantIDs []string) []string {
 	indexNames := make([]string, len(tenantIDs))
 	for i, tenantID := range tenantIDs {
-		indexNames[i] = fmt.Sprintf("ragflow_%s", tenantID)
+		indexNames[i] = utility.ChunkIndexName(tenantID)
 	}
 	return indexNames
 }

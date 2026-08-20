@@ -31,6 +31,7 @@ from common import settings
 from common.metadata_utils import dedupe_list
 from api.db.db_models import Knowledgebase
 from common.doc_store.doc_store_base import OrderByExpr
+from common.doc_store.index_name import doc_meta_index_name
 
 
 def _es_response_total(response: Any) -> Optional[int]:
@@ -77,7 +78,7 @@ class DocMetadataService:
         Returns:
             Index name for document metadata
         """
-        return f"ragflow_doc_meta_{tenant_id}"
+        return doc_meta_index_name(tenant_id)
 
     @staticmethod
     def _extract_metadata(flat_meta: Dict) -> Dict:

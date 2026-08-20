@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
+	"ragflow/internal/utility"
 	"sort"
 	"strconv"
 	"strings"
@@ -370,7 +371,7 @@ func (h *DatasetsHandler) GetKnowledgeGraph(c *gin.Context) {
 		return
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	indexName := utility.ChunkIndexName(tenantID)
 	exists, err := docEngine.ChunkStoreExists(c.Request.Context(), indexName, datasetID)
 	if err != nil {
 		jsonInternalError(c, err)
@@ -469,7 +470,7 @@ func (h *DatasetsHandler) DeleteKnowledgeGraph(c *gin.Context) {
 		return
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	indexName := utility.ChunkIndexName(tenantID)
 	if _, err := docEngine.DeleteChunks(c.Request.Context(), map[string]interface{}{
 		"knowledge_graph_kwd": []string{"graph", "subgraph", "entity", "relation", "community_report"},
 	}, indexName, datasetID); err != nil {
@@ -524,7 +525,7 @@ func (h *DatasetsHandler) RemoveTags(c *gin.Context) {
 		return
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	indexName := utility.ChunkIndexName(tenantID)
 	docEngine := engine.Get()
 	if docEngine == nil {
 		jsonError(c, common.CodeServerError, "Document engine is not initialized")

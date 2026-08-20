@@ -9,6 +9,7 @@ import (
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
 	modelModule "ragflow/internal/entity/models"
+	"ragflow/internal/utility"
 )
 
 // Retrieval performs a full knowledge graph retrieval and returns
@@ -51,7 +52,7 @@ func makeIndexNames(tenantIDs []string) []string {
 
 // indexName builds the search index name from a tenant ID.
 func indexName(tenantID string) string {
-	return "ragflow_" + tenantID
+	return utility.ChunkIndexName(tenantID)
 }
 
 // searchTypeSamples searches for ty2ents data.

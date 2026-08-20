@@ -53,7 +53,7 @@ class ElasticSearchConnectionPool:
 
     def _connect(self):
         self.es_conn = Elasticsearch(
-            self.ES_CONFIG["hosts"].split(","),
+            [host.strip() for host in self.ES_CONFIG["hosts"].split(",") if host.strip()],
             basic_auth=(self.ES_CONFIG["username"], self.ES_CONFIG[
                 "password"]) if "username" in self.ES_CONFIG and "password" in self.ES_CONFIG else None,
             verify_certs= self.ES_CONFIG.get("verify_certs", False),

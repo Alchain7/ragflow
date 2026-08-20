@@ -26,6 +26,7 @@ import (
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
+	"ragflow/internal/utility"
 )
 
 // KBDocIDsMap maps a KB ID to its document IDs.
@@ -52,7 +53,7 @@ func NewMetadataService() *MetadataService {
 
 // BuildMetadataIndexName constructs the metadata index name for a tenant
 func BuildMetadataIndexName(tenantID string) string {
-	return fmt.Sprintf("ragflow_doc_meta_%s", tenantID)
+	return utility.DocMetaIndexName(tenantID)
 }
 
 // GetTenantIDByKBID retrieves tenant ID from knowledge base ID
@@ -70,8 +71,8 @@ func (s *MetadataService) GetTenantIDByKBIDs(kbIDs []string) (string, error) {
 
 // SearchMetadataResponse holds the result of a metadata search
 type SearchMetadataResponse struct {
-	IndexName string
-	MetadataRecords   []map[string]interface{}
+	IndexName       string
+	MetadataRecords []map[string]interface{}
 }
 
 // SearchMetadata searches the metadata index with the given parameters
@@ -92,8 +93,8 @@ func (s *MetadataService) SearchMetadata(kbID, tenantID string, docIDs []string,
 	}
 
 	return &SearchMetadataResponse{
-		IndexName: BuildMetadataIndexName(tenantID),
-		MetadataRecords:   searchResult.MetadataRecords,
+		IndexName:       BuildMetadataIndexName(tenantID),
+		MetadataRecords: searchResult.MetadataRecords,
 	}, nil
 }
 
@@ -123,8 +124,8 @@ func (s *MetadataService) SearchMetadataByKBs(kbIDs []string, size int) (*Search
 	}
 
 	return &SearchMetadataResponse{
-		IndexName: BuildMetadataIndexName(tenantID),
-		MetadataRecords:   searchResult.MetadataRecords,
+		IndexName:       BuildMetadataIndexName(tenantID),
+		MetadataRecords: searchResult.MetadataRecords,
 	}, nil
 }
 

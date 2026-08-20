@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"ragflow/internal/server"
 	"ragflow/internal/utility"
+	"strings"
 	"time"
 
 	"github.com/elastic/go-elasticsearch/v8"
@@ -53,8 +54,18 @@ func NewEngine(cfg interface{}) (*elasticsearchEngine, error) {
 	}
 
 	// Create ES client
+	addresses := make([]string, 0)
+	for _, address := range strings.Split(esConfig.Hosts, ",") {
+		if address = strings.TrimSpace(address); address != "" {
+			addresses = append(addresses, address)
+		}
+	}
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("Elasticsearch hosts cannot be empty")
+	}
+
 	client, err := elasticsearch.NewClient(elasticsearch.Config{
-		Addresses: []string{esConfig.Hosts},
+		Addresses: addresses,
 		Username:  esConfig.Username,
 		Password:  esConfig.Password,
 		Transport: &http.Transport{
@@ -86,13 +97,11 @@ func NewEngine(cfg interface{}) (*elasticsearchEngine, error) {
 		config: esConfig,
 	}
 
-	// Create two index templates for different index types
-	// Template for chunk indices (ragflow_*) - priority 1
-	if err := engine.CreateIndexTemplate(context.Background(), "ragflow_mapping", "ragflow_*", "mapping.json", 1); err != nil {
+	// Create two templates within the cloud-authorized yyzd_es* namespace.
+	if err := engine.CreateIndexTemplate(context.Background(), "yyzd_es_mapping", utility.ElasticsearchChunkIndexPattern(), "mapping.json", 1); err != nil {
 		return nil, fmt.Errorf("failed to create chunk index template: %w", err)
 	}
-	// Template for doc_meta indices (ragflow_doc_meta_*) - priority 2 (higher than ragflow_*)
-	if err := engine.CreateIndexTemplate(context.Background(), "ragflow_doc_meta_mapping", "ragflow_doc_meta_*", "doc_meta_es_mapping.json", 2); err != nil {
+	if err := engine.CreateIndexTemplate(context.Background(), "yyzd_es_doc_meta_mapping", utility.ElasticsearchDocMetaIndexPattern(), "doc_meta_es_mapping.json", 2); err != nil {
 		return nil, fmt.Errorf("failed to create doc_meta index template: %w", err)
 	}
 
@@ -159,7 +168,7 @@ func (e *elasticsearchEngine) CreateIndexTemplate(ctx context.Context, templateN
 	// Build template body with proper structure
 	templateBody := map[string]interface{}{
 		"index_patterns": []string{indexPattern},
-		"priority": p, // Configurable priority to override existing templates
+		"priority":       p, // Configurable priority to override existing templates
 		"template": map[string]interface{}{
 			"settings": templateSettings,
 			"mappings": templateMappings,

@@ -39,6 +39,7 @@ import (
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/entity"
+	"ragflow/internal/utility"
 )
 
 const (
@@ -942,7 +943,7 @@ func (s *ConnectorService) deleteConnectorDocumentChunks(tenantID, kbID string, 
 		return
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	indexName := utility.ChunkIndexName(tenantID)
 	for _, document := range documents {
 		_, _ = docEngine.DeleteChunks(context.Background(), map[string]interface{}{"doc_id": document.ID}, indexName, kbID)
 	}

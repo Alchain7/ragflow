@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"ragflow/internal/utility"
 
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 )
@@ -94,5 +95,5 @@ func (e *elasticsearchEngine) indexExists(ctx context.Context, indexName string)
 
 // buildMetadataIndexName returns the metadata index name for a tenant
 func buildMetadataIndexName(tenantID string) string {
-	return fmt.Sprintf("ragflow_doc_meta_%s", tenantID)
+	return utility.DocMetaIndexName(tenantID)
 }

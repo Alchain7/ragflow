@@ -1,11 +1,11 @@
 {
-  "difyConsoleApiUrl": "http://192.168.0.222:18081",
+  "difyConsoleApiUrl": "http://192.168.88.10:18081",
   "difyPlaintextDebug": false,
   "difyResponseDebug": true,
   "difyResponseDebugMaxChars": 8192,
   "difyResponseDebugMaxEvents": 200,
   "difyServiceApiAllowedOrigins": [
-    "http://192.168.0.222:18081",
-    "http://192.168.0.222:18083"
+    "http://192.168.88.10:18081",
+    "http://192.168.88.10:18083"
   ]
 }

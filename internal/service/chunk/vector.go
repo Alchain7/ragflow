@@ -23,8 +23,9 @@ import (
 	"strconv"
 	"strings"
 
-	"ragflow/internal/engine/types"
 	"ragflow/internal/common"
+	"ragflow/internal/engine/types"
+	"ragflow/internal/utility"
 
 	"go.uber.org/zap"
 )
@@ -75,7 +76,7 @@ func FetchChunkVectors(ctx context.Context, engine vectorFetcher, chunkIDs, tena
 
 	// Query each tenant index for the requested chunk vectors.
 	for _, tid := range tenantIDs {
-		idxName := fmt.Sprintf("ragflow_%s", tid)
+		idxName := utility.ChunkIndexName(tid)
 		res, err := engine.Search(ctx, &types.SearchRequest{
 			IndexNames:   []string{idxName},
 			KbIDs:        kbIDs,

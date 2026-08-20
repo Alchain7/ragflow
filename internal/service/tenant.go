@@ -23,6 +23,7 @@ import (
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/entity"
+	"ragflow/internal/utility"
 	"strings"
 )
 
@@ -325,8 +326,8 @@ func (s *TenantService) CreateChunkStore(req *CreateDatasetTableRequest) (*Creat
 		return nil, common.CodeDataError, fmt.Errorf("vector_size must be positive")
 	}
 
-	// Build table name prefix: ragflow_<tenant_id>
-	tableName := fmt.Sprintf("ragflow_%s", kb.TenantID)
+	// Build the document-store name from the active engine namespace.
+	tableName := utility.ChunkIndexName(kb.TenantID)
 
 	// Call document engine to create table
 	// Full table name will be built as "{tableName}_{kb_id}"
@@ -354,7 +355,7 @@ func (s *TenantService) DeleteChunkStore(kbID string) (common.ErrorCode, error) 
 	}
 
 	// Call document engine to delete table
-	err = s.docEngine.DropChunkStore(context.Background(), fmt.Sprintf("ragflow_%s", kb.TenantID), kbID)
+	err = s.docEngine.DropChunkStore(context.Background(), utility.ChunkIndexName(kb.TenantID), kbID)
 	if err != nil {
 		return common.CodeServerError, fmt.Errorf("failed to delete table: %w", err)
 	}

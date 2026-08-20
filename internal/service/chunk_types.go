@@ -24,7 +24,6 @@ import (
 	"ragflow/internal/server"
 	"strings"
 
-
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
@@ -43,10 +42,9 @@ type ChunkService struct {
 	searchService  *SearchService
 }
 
-
 // RetrievalTestRequest retrieval test request
 type RetrievalTestRequest struct {
-	Datasets               common.StringSlice      `json:"dataset_ids" binding:"required"` // string or []string
+	Datasets               common.StringSlice     `json:"dataset_ids" binding:"required"` // string or []string
 	Question               string                 `json:"question"`
 	Page                   *int                   `json:"page,omitempty"`
 	Size                   *int                   `json:"size,omitempty"`
@@ -111,7 +109,7 @@ func (s *ChunkService) Get(req *GetChunkRequest, userID string) (*GetChunkRespon
 			continue
 		}
 
-		indexName := fmt.Sprintf("ragflow_%s", tenant.TenantID)
+		indexName := utility.ChunkIndexName(tenant.TenantID)
 
 		doc, err := s.docEngine.GetChunk(ctx, indexName, req.ChunkID, kbIDs)
 		if err != nil {
@@ -227,7 +225,7 @@ func (s *ChunkService) List(req *ListChunksRequest, userID string) (*ListChunksR
 		return nil, fmt.Errorf("failed to get kb ids: %w", err)
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", targetTenantID)
+	indexName := utility.ChunkIndexName(targetTenantID)
 
 	page := common.CoalesceInt(req.Page, 1)
 	size := common.CoalesceInt(req.Size, 30)
@@ -390,7 +388,7 @@ func (s *ChunkService) UpdateChunk(req *UpdateChunkRequest, userID string) error
 	}
 
 	// Fetch existing chunk first
-	indexName := fmt.Sprintf("ragflow_%s", targetTenantID)
+	indexName := utility.ChunkIndexName(targetTenantID)
 	existingChunk, err := s.docEngine.GetChunk(ctx, indexName, req.ChunkID, []string{req.DatasetID})
 	if err != nil {
 		return fmt.Errorf("failed to get existing chunk: %w", err)
@@ -534,7 +532,7 @@ func (s *ChunkService) RemoveChunks(req *RemoveChunksRequest, userID string) (in
 		return 0, fmt.Errorf("user does not have access to this document")
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", targetTenantID)
+	indexName := utility.ChunkIndexName(targetTenantID)
 
 	// Build condition
 	condition := make(map[string]interface{})

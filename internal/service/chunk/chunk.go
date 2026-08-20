@@ -453,7 +453,6 @@ func hydrateChunkVectors(ctx context.Context, engine engine.DocEngine, chunks []
 	}
 }
 
-
 // Get retrieves a chunk by ID
 func (s *ChunkService) Get(req *service.GetChunkRequest, userID string) (*service.GetChunkResponse, error) {
 	if s.docEngine == nil {
@@ -484,7 +483,7 @@ func (s *ChunkService) Get(req *service.GetChunkRequest, userID string) (*servic
 			continue
 		}
 
-		indexName := fmt.Sprintf("ragflow_%s", tenant.TenantID)
+		indexName := utility.ChunkIndexName(tenant.TenantID)
 
 		doc, err := s.docEngine.GetChunk(ctx, indexName, req.ChunkID, kbIDs)
 		if err != nil {
@@ -597,7 +596,7 @@ func (s *ChunkService) List(req *service.ListChunksRequest, userID string) (*ser
 		return nil, fmt.Errorf("failed to get kb ids: %w", err)
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", targetTenantID)
+	indexName := utility.ChunkIndexName(targetTenantID)
 
 	page := common.CoalesceInt(req.Page, 1)
 	size := common.CoalesceInt(req.Size, 30)
@@ -769,7 +768,7 @@ func (s *ChunkService) UpdateChunk(req *service.UpdateChunkRequest, userID strin
 	}
 
 	// Fetch existing chunk first
-	indexName := fmt.Sprintf("ragflow_%s", targetTenantID)
+	indexName := utility.ChunkIndexName(targetTenantID)
 	existingChunk, err := s.docEngine.GetChunk(ctx, indexName, req.ChunkID, []string{req.DatasetID})
 	if err != nil {
 		return fmt.Errorf("failed to get existing chunk: %w", err)
@@ -902,7 +901,7 @@ func (s *ChunkService) RemoveChunks(req *service.RemoveChunksRequest, userID str
 		return 0, fmt.Errorf("user does not have access to this document")
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", targetTenantID)
+	indexName := utility.ChunkIndexName(targetTenantID)
 
 	// Build condition
 	condition := make(map[string]interface{})
@@ -931,4 +930,3 @@ func (s *ChunkService) RemoveChunks(req *service.RemoveChunksRequest, userID str
 
 	return deletedCount, nil
 }
-

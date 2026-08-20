@@ -89,10 +89,11 @@ ragflow:
   # Browser-readable runtime settings. Changes take effect after the workload
   # reloads; Docker Compose uses conf/runtime-config.json directly.
   runtime_config:
-    difyConsoleApiUrl: "http://192.168.0.104:5001"
+    difyConsoleApiUrl: "http://192.168.88.10:18081"
     difyPlaintextDebug: false
     difyServiceApiAllowedOrigins:
-      - "http://192.168.0.104:5001"
+      - "http://192.168.88.10:18081"
+      - "http://192.168.88.10:18083"
 
   # Optional yaml formatted override for the
   # llm_factories.json file inside the RAGFlow

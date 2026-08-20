@@ -32,6 +32,7 @@ import (
 	"ragflow/internal/engine/types"
 	"ragflow/internal/entity"
 	"ragflow/internal/service/nlp"
+	"ragflow/internal/utility"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -120,7 +121,7 @@ func (s *MetadataService) GetAllTagsInPortion(tenantID string, kbIDs []string) (
 		return make(map[string]float64), nil
 	}
 
-	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	indexName := utility.ChunkIndexName(tenantID)
 
 	// Search with large limit to get all tag_kwd values
 	searchReq := &types.SearchRequest{
@@ -169,7 +170,7 @@ func (s *MetadataService) TagQuery(question string, tenantIDs []string, kbIDs []
 	// Build index names for all tenant IDs
 	indexNames := make([]string, len(tenantIDs))
 	for i, tenantID := range tenantIDs {
-		indexNames[i] = fmt.Sprintf("ragflow_%s", tenantID)
+		indexNames[i] = utility.ChunkIndexName(tenantID)
 	}
 
 	// Process question to get match text

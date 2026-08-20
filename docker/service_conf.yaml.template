@@ -27,6 +27,7 @@ es:
   hosts: 'http://${ES_HOST:-es01}:9200'
   username: '${ES_USER:-elastic}'
   password: '${ELASTIC_PASSWORD:-infini_rag_flow}'
+  index_prefix: '${ES_INDEX_PREFIX:-yyzd_es}'
 os:
   hosts: 'http://${OS_HOST:-opensearch01}:9201'
   username: '${OS_USER:-admin}'
@@ -78,15 +79,15 @@ user_default_llm:
 #   port: 5432
 #   max_connections: 100
 #   stale_timeout: 30
-# s3:
-#   access_key: 'access_key'
-#   secret_key: 'secret_key'
-#   region: 'region'
-#   endpoint_url: 'endpoint_url'
-#   bucket: 'bucket'
-#   prefix_path: 'prefix_path'
-#   signature_version: 'v4'
-#   addressing_style: 'path'
+s3:
+  access_key: '${S3_ACCESS_KEY:-}'
+  secret_key: '${S3_SECRET_KEY:-}'
+  region_name: '${S3_REGION:-us-east-1}'
+  endpoint_url: '${S3_ENDPOINT_URL:-}'
+  bucket: '${S3_BUCKET:-}'
+  prefix_path: '${S3_PREFIX_PATH:-ragflow}'
+  signature_version: '${S3_SIGNATURE_VERSION:-s3v4}'
+  addressing_style: '${S3_ADDRESSING_STYLE:-path}'
 # oss:
 #   access_key: '${ACCESS_KEY}'
 #   secret_key: '${SECRET_KEY}'

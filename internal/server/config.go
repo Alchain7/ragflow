@@ -500,7 +500,7 @@ func FromEnvironments() error {
 	switch storageType {
 	case "minio":
 		globalConfig.StorageEngine.Type = StorageMinio
-	case "s3":
+	case "s3", "aws_s3":
 		globalConfig.StorageEngine.Type = StorageS3
 	case "oss":
 		globalConfig.StorageEngine.Type = StorageOSS
@@ -779,10 +779,20 @@ func FromConfigFile(configPath string) error {
 			s3Config := v.Sub("s3")
 			if s3Config != nil {
 				if globalConfig.StorageEngine.S3 == nil {
+					region := s3Config.GetString("region_name")
+					if region == "" {
+						region = s3Config.GetString("region")
+					}
 					globalConfig.StorageEngine.S3 = &S3Config{
-						AccessKey: s3Config.GetString("access_key"),
-						SecretKey: s3Config.GetString("secret_key"),
-						Region:    s3Config.GetString("region"),
+						AccessKey:        s3Config.GetString("access_key"),
+						SecretKey:        s3Config.GetString("secret_key"),
+						SessionToken:     s3Config.GetString("session_token"),
+						Region:           region,
+						EndpointURL:      s3Config.GetString("endpoint_url"),
+						SignatureVersion: s3Config.GetString("signature_version"),
+						AddressingStyle:  s3Config.GetString("addressing_style"),
+						Bucket:           s3Config.GetString("bucket"),
+						PrefixPath:       s3Config.GetString("prefix_path"),
 					}
 				}
 			}

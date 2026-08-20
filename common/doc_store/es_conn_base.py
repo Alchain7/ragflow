@@ -28,6 +28,7 @@ from elasticsearch.client import IndicesClient
 from common.file_utils import get_project_base_directory
 from common.misc_utils import convert_bytes
 from common.doc_store.doc_store_base import DocStoreConnection, OrderByExpr, MatchExpr
+from common.doc_store.index_name import assert_es_index_name
 from rag.nlp import is_english, rag_tokenizer
 from common import settings
 
@@ -127,6 +128,7 @@ class ESConnectionBase(DocStoreConnection):
 
     def create_idx(self, index_name: str, dataset_id: str, vector_size: int, parser_id: str = None):
         # parser_id is used by Infinity but not needed for ES (kept for interface compatibility)
+        assert_es_index_name(index_name)
         if self.index_exist(index_name, dataset_id):
             return True
         try:
@@ -140,9 +142,10 @@ class ESConnectionBase(DocStoreConnection):
         """
         Create a document metadata index.
 
-        Index name pattern: ragflow_doc_meta_{tenant_id}
+        Index name pattern: yyzd_es_doc_meta_{tenant_id}
         - Per-tenant metadata index for storing document metadata fields
         """
+        assert_es_index_name(index_name)
         if self.index_exist(index_name, ""):
             return True
         try:
